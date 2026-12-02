@@ -1,5 +1,41 @@
 # Live voice test results
 
+## 2026-12-02: synthetic playback continuity
+
+Two bots joined a voice channel with the recorder restricted to the music
+bot's audio. No human speech was recorded. The runs used the local workspace
+and do not establish behavior for the published modules.
+
+- A 50-second tone produced 45.98 seconds of decoded WAV audio with the
+  original recorder. Its gap counter did not correct for late packets, so its
+  reported missing count cannot be treated as final packet loss.
+- A subsequent attempt stalled during the music bot's DAVE handshake and did
+  not play audio. This remains an intermittent interoperability issue. The
+  client now applies a default handshake deadline to avoid waiting indefinitely.
+- After adding packet reordering and Opus loss concealment, a 40-second tone
+  produced a 39.98-second, non-silent WAV. Near the end of that run, the
+  recorder reported 1,678 received packets, 321 unrecovered sequence gaps,
+  and 358 late or duplicate arrivals. Gap counts use a bounded late-arrival
+  window and do not establish where loss occurred. The WAV duration includes
+  concealed audio; it is not evidence of loss-free delivery.
+- A separate 25-second run used temporary receive-path instrumentation. All
+  1,250 tone sends returned success; after the sender's SSRC was identified,
+  the receiver saw 1,092 RTP packets for that sender and delivered all 1,092
+  after transport and DAVE decryption, with no decryption failures for those
+  packets. The recorder inserted 197 concealed frames and discarded 41 packets
+  that arrived too late or were duplicates; the WAV lasted 24.96 seconds.
+  The receive counter can exclude packets before SSRC identification. These
+  observations place the observed gaps before the instrumented decryption
+  stage, but do not distinguish network, relay, or local socket loss.
+- In a separate 20-second comparison, recorder decoding and file writing were
+  disabled. All 1,000 tone sends returned success; 874 matched RTP packets
+  reached the instrumented receive loop and all 874 decrypted. This is
+  consistent with the preceding run, but sequential tests cannot rule out
+  differences in network conditions or isolate a specific cause.
+
+These runs did not include a listener or a membership rejoin test. Repeat the
+measurement across networks and voice regions before attributing the gaps.
+
 ## 2026-11-27: isolated synthetic audio and receiver rejoin
 
 - **Build:** Go 1.22 workspace with unreleased local DAVE and MLS changes.

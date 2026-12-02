@@ -66,13 +66,17 @@ local id = oldID
 if bucket ~= '' then id = 'b:' .. bucket end
 local oldRemaining = redis.call('HGET', KEYS[3], id .. ':n')
 local oldReset = tonumber(redis.call('HGET', KEYS[3], id .. ':t') or '0')
-if not oldRemaining and oldID ~= id then
-  oldRemaining = redis.call('HGET', KEYS[3], oldID .. ':n')
-  oldReset = tonumber(redis.call('HGET', KEYS[3], oldID .. ':t') or '0')
-end
 if oldRemaining and oldReset > now then
   remaining = math.min(remaining, tonumber(oldRemaining))
   reset = math.max(reset, oldReset)
+end
+if oldID ~= id then
+  local previousRemaining = redis.call('HGET', KEYS[3], oldID .. ':n')
+  local previousReset = tonumber(redis.call('HGET', KEYS[3], oldID .. ':t') or '0')
+  if previousRemaining and previousReset > now then
+    remaining = math.min(remaining, tonumber(previousRemaining))
+    reset = math.max(reset, previousReset)
+  end
 end
 redis.call('HSET', KEYS[3], id .. ':n', remaining, id .. ':t', reset)
 redis.call('ZADD', KEYS[5], math.max(now, reset) + ttl, 'b|' .. id)

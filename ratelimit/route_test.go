@@ -143,6 +143,92 @@ func TestHeaderless429UpdatesKnownBucket(t *testing.T) {
 	}
 }
 
+func TestDiscoveryPreservesCooldownLearnedBeforeBucketHash(t *testing.T) {
+	l := NewLimiter(nil).(*limiter)
+	path := "/channels/1/messages"
+	// A 429 can arrive without a bucket hash before an earlier successful
+	// response identifies the bucket. The later response must not erase it.
+	l.UpdateRoute("GET", path, Info{Remaining: 0, ResetAfter: time.Second})
+	l.UpdateRoute("GET", path, Info{Bucket: "discovered", Remaining: 4, ResetAfter: time.Second})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if release, err := l.AcquireRoute(ctx, "GET", path); !errors.Is(err, context.DeadlineExceeded) {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("request ignored the existing cooldown: %v", err)
+	}
+}
+
+func TestWaitFollowsBucketMappingChangedDuringCooldown(t *testing.T) {
+	l := NewLimiter(nil).(*limiter)
+	path := "/channels/1/messages"
+	l.UpdateRoute("GET", path, Info{Remaining: 0, ResetAfter: 100 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- l.WaitRoute(ctx, "GET", path) }()
+	time.Sleep(20 * time.Millisecond)
+	l.UpdateRoute("GET", path, Info{Bucket: "discovered", Remaining: 0, ResetAfter: time.Second})
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait ignored the newly mapped cooldown: %v", err)
+	}
+}
+
+func TestBucketChangePreservesCooldownAcrossSharedRoutes(t *testing.T) {
+	l := NewLimiter(nil).(*limiter)
+	first, second := "/channels/1/messages", "/channels/1/pins"
+	l.UpdateRoute("GET", first, Info{Bucket: "old", Remaining: 0, ResetAfter: time.Second})
+	l.UpdateRoute("GET", second, Info{Bucket: "new", Remaining: 3, ResetAfter: time.Second})
+	l.UpdateRoute("GET", first, Info{Bucket: "new", Remaining: 2, ResetAfter: time.Second})
+	for _, path := range []string{first, second} {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		release, err := l.AcquireRoute(ctx, "GET", path)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			if release != nil {
+				release()
+			}
+			t.Fatalf("%s ignored the migrated cooldown: %v", path, err)
+		}
+	}
+}
+
+func TestConcurrentBucketRemappingPreservesCooldown(t *testing.T) {
+	l := NewLimiter(nil).(*limiter)
+	path := "/channels/1/messages"
+	l.UpdateRoute("GET", path, Info{Remaining: 0, ResetAfter: 2 * time.Second})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				l.UpdateRoute("GET", path, Info{Bucket: fmt.Sprint((i + j) % 2), Remaining: 3, ResetAfter: time.Second})
+			}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			if i%2 == 0 {
+				if err := l.WaitRoute(ctx, "GET", path); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("wait admitted during remapping: %v", err)
+				}
+			} else if release, err := l.AcquireRoute(ctx, "GET", path); !errors.Is(err, context.DeadlineExceeded) {
+				if release != nil {
+					release()
+				}
+				t.Errorf("reservation admitted during remapping: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
 func TestOutOfOrderUpdatesAndNewWindow(t *testing.T) {
 	l := NewLimiter(nil)
 	route := l.(RouteLimiter)

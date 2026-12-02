@@ -2,10 +2,46 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
+
+func TestWaitHonorsGlobalCooldownArrivingDuringTokenWait(t *testing.T) {
+	for _, bucket := range []string{"", "/channels/1/messages"} {
+		t.Run(bucket, func(t *testing.T) {
+			l := NewLimiter(nil).(*limiter)
+			l.globalLimiter = rate.NewLimiter(rate.Every(200*time.Millisecond), 1)
+			if !l.globalLimiter.Allow() {
+				t.Fatal("failed to consume initial global token")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			done := make(chan error, 1)
+			go func() { done <- l.Wait(ctx, bucket) }()
+			deadline := time.Now().Add(time.Second)
+			for l.globalLimiter.Tokens() >= 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("request did not reserve a global token")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			l.Update("", Info{Global: true, ResetAfter: 5 * time.Second})
+			select {
+			case err := <-done:
+				t.Fatalf("request passed the new global cooldown: %v", err)
+			case <-time.After(350 * time.Millisecond):
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled wait = %v", err)
+			}
+		})
+	}
+}
 
 func TestLimiter_NoLimits(t *testing.T) {
 	l := NewLimiter(NewMemoryStore())

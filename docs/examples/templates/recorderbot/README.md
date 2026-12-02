@@ -28,9 +28,18 @@ user ID. Keep the output directory private; it contains recorded conversations.
 For automated tests, `VOICE_TEST_SPEAKER_ID` can restrict recording to one
 speaker's Discord user ID; other speakers' audio is not written to disk.
 Set `VOICE_TEST_PACKET_STATS=1` to log received and missing sequence numbers
-for the selected speaker. A gap can reflect network loss or decryption failure.
+for the selected speaker. Late packets can repair recent gaps in those counts;
+an unrecovered gap can reflect network loss or decryption failure. At shutdown,
+the recorder also reports concealed and too-late or duplicate packet counts.
 Restart the recorder when the music bot reconnects: a new RTP stream can have
 a different sequence number, so statistics spanning that restart are unreliable.
+
+The recorder buffers a small window of RTP packets to handle reordering and
+uses Opus packet-loss concealment for short unrecovered gaps. Concealed audio
+is an approximation, not a recovered packet. Long sequence jumps are treated
+as discontinuities rather than generating unbounded replacement audio.
+The example decodes and writes on the receive callback; production recorders
+should move that work to a bounded queue so it cannot block UDP reads.
 
 For a two-bot integration check, start the `musicbot` template with its own token
 and use `./docs/examples/templates/run-voice-bots.sh` from the repository root. To avoid putting tokens

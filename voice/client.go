@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
 	"sync"
 	"time"
 
@@ -152,11 +153,15 @@ func NewClient(conn Connection, guildID, channelID, userID snowflake.ID) *Client
 }
 
 // Connect transitions the client from Idle to Connected. It performs the
-// full voice handshake, including UDP discovery and SelectProtocol.
+// full voice handshake, including UDP discovery and SelectProtocol. If ctx
+// has no deadline, the handshake is limited to 30 seconds. Callers may set
+// their own deadline to choose a different limit.
 func (c *Client) Connect(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancelHandshake := voiceHandshakeContext(ctx)
+	defer cancelHandshake()
 	c.mu.Lock()
 	if c.State != StateIdle {
 		c.mu.Unlock()
@@ -177,8 +182,13 @@ func (c *Client) Connect(ctx context.Context) error {
 	// The voice Connection interface has blocking reads but no context-aware
 	// method. Close it when the caller cancels so a handshake read is released.
 	stopCancelWatch := make(chan struct{})
-	defer close(stopCancelWatch)
+	cancelWatchDone := make(chan struct{})
+	defer func() {
+		close(stopCancelWatch)
+		<-cancelWatchDone
+	}()
 	go func() {
+		defer close(cancelWatchDone)
 		select {
 		case <-ctx.Done():
 			_ = c.Conn.Close()
@@ -442,6 +452,13 @@ func (c *Client) Connect(ctx context.Context) error {
 	return c.failConnect(errors.New("voice: timed out waiting for Ready + SessionDescription + DaveReady"))
 }
 
+func voiceHandshakeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, 30*time.Second)
+}
+
 func containsVoiceMode(modes []string, wanted string) bool {
 	for _, mode := range modes {
 		if mode == wanted {
@@ -612,7 +629,16 @@ func (c *Client) sendBinaryPayload(op int, data []byte) error {
 }
 
 func (c *Client) audioReadLoop() {
+	c.audioReadLoopWithReader((*UDPConnection).Read)
+}
 
+func (c *Client) audioReadLoopWithReader(read func(*UDPConnection) ([]byte, error)) {
+	c.mu.Lock()
+	initialUDP := c.UDP
+	c.mu.Unlock()
+	if initialUDP == nil {
+		return
+	}
 	// RTP constants (matching disgo)
 	const (
 		rtpHeaderSize  = 12
@@ -627,12 +653,18 @@ func (c *Client) audioReadLoop() {
 		aead := c.aead
 		c.mu.Unlock()
 
-		if udp == nil {
+		if udp != initialUDP {
 			return
 		}
 
-		packet, err := udp.Read()
+		packet, err := read(udp)
 		if err != nil {
+			var networkErr net.Error
+			if errors.As(err, &networkErr) && networkErr.Timeout() {
+				// Silence can exceed the UDP read deadline; keep receiving
+				// until the connection is closed or another error occurs.
+				continue
+			}
 			slog.Debug("voice audio read stopped", "error", err)
 			return
 		}

@@ -45,6 +45,54 @@ func TestUnknownRouteAllowsOneDiscoveryRequest(t *testing.T) {
 	}
 }
 
+func TestOutOfOrderResponsesDoNotReopenRoute(t *testing.T) {
+	var calls atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	c := New("token", nil, &mockHTTPClient{DoFunc: func(*http.Request) (*http.Response, error) {
+		remaining := "0"
+		switch calls.Add(1) {
+		case 1:
+			remaining = "2"
+		case 2:
+			close(firstStarted)
+			<-releaseFirst
+			remaining = "1"
+		}
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Header: http.Header{
+			"X-Ratelimit-Bucket": {"bucket"}, "X-Ratelimit-Remaining": {remaining},
+			"X-Ratelimit-Reset-After": {"2"},
+		}}, nil
+	}})
+	path := "/channels/1/messages"
+	if err := c.Request(context.Background(), "GET", path, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() { first <- c.Request(context.Background(), "GET", path, nil, nil) }()
+	<-firstStarted
+	secondCtx, stopSecond := context.WithTimeout(context.Background(), time.Second)
+	err := c.Request(secondCtx, "GET", path, nil, nil)
+	stopSecond()
+	if err != nil {
+		close(releaseFirst)
+		<-first
+		t.Fatal(err)
+	}
+	close(releaseFirst)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := c.Request(ctx, "GET", path, nil, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stale response reopened the route: %v", err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("sent %d requests, want 3", got)
+	}
+}
+
 func TestProbeReleasedOnTransportFailure(t *testing.T) {
 	var calls atomic.Int32
 	c := New("token", nil, &mockHTTPClient{DoFunc: func(*http.Request) (*http.Response, error) {

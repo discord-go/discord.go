@@ -66,6 +66,9 @@ machine. `GetState` and `ConnectionState.IsActive` expose lifecycle state;
 `String` provides a diagnostic name. `Reconnect` requires a
 `ConnFactory(endpoint)` and preserves the DAVE session.
 
+If the context passed to `Connect` has no deadline, the handshake has a
+30-second limit. Supply a context with a deadline to choose a different limit.
+
 ## Using Audio And Speaking State
 
 Call `SetSpeaking` with `Microphone`, `Soundshare`, `Priority`, or a bitwise
@@ -78,6 +81,10 @@ send — if it reaches `2^32 - 1`, `SendOpus` returns an error instead of
 wrapping to zero and reusing a nonce. Received audio can be delivered
 through `OnAudioPacket` after SSRC mapping. `NewAESGCMEncrypter` exposes a
 generic AES-GCM `Encrypter` with 12-byte nonce normalization.
+
+The receive callback runs on the audio read loop. Keep it short: blocking
+work can delay later UDP reads. Applications that process audio asynchronously
+should copy frames into a bounded queue and define how to handle a full queue.
 
 ## Common Patterns
 

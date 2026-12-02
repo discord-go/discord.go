@@ -18,10 +18,16 @@ import (
 	"github.com/discord-go/discord.go/ratelimit"
 )
 
-// testRedisCluster starts three isolated loopback-only Redis nodes. Each EVAL
-// uses redis-cli's cluster routing so connections to different nodes can reach
-// the key's owner. No existing Redis service or cluster is modified.
-func testRedisCluster(t *testing.T) func(int) EvalFunc {
+type testCluster struct {
+	ports     []int
+	processes []*exec.Cmd
+	cli       string
+	eval      func(int) EvalFunc
+}
+
+// startTestCluster starts isolated loopback-only Redis nodes. Each EVAL uses
+// redis-cli's cluster routing. No existing Redis service or cluster is modified.
+func startTestCluster(t *testing.T, replicas int) *testCluster {
 	t.Helper()
 	server, err := exec.LookPath("redis-server")
 	if err != nil {
@@ -45,7 +51,8 @@ func testRedisCluster(t *testing.T) func(int) EvalFunc {
 			_ = p.bus.Close()
 		}
 	}()
-	for attempts := 0; len(reserved) < 3 && attempts < 100; attempts++ {
+	count := 3 * (replicas + 1)
+	for attempts := 0; len(reserved) < count && attempts < 200; attempts++ {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -62,7 +69,7 @@ func testRedisCluster(t *testing.T) func(int) EvalFunc {
 		}
 		reserved = append(reserved, pair{port: port, client: listener, bus: bus})
 	}
-	if len(reserved) != 3 {
+	if len(reserved) != count {
 		t.Fatal("unable to reserve Redis Cluster ports")
 	}
 	root := t.TempDir()
@@ -85,7 +92,7 @@ func testRedisCluster(t *testing.T) func(int) EvalFunc {
 		cmd := exec.Command(server,
 			"--bind", "127.0.0.1", "--port", strconv.Itoa(p.port),
 			"--protected-mode", "yes", "--save", "", "--appendonly", "no",
-			"--cluster-enabled", "yes", "--cluster-node-timeout", "1000",
+			"--cluster-enabled", "yes", "--cluster-node-timeout", "1000", "--repl-diskless-sync-delay", "0",
 			"--cluster-config-file", filepath.Join(dir, "nodes.conf"),
 			"--dir", dir, "--logfile", filepath.Join(dir, "redis.log"))
 		if err := cmd.Start(); err != nil {
@@ -94,9 +101,19 @@ func testRedisCluster(t *testing.T) func(int) EvalFunc {
 		processes = append(processes, cmd)
 		deadline := time.Now().Add(8 * time.Second)
 		for {
-			conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p.port)), 100*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			out, err := exec.CommandContext(ctx, cli, "-h", "127.0.0.1", "-p", strconv.Itoa(p.port), "--raw", "INFO", "server").Output()
+			cancel()
+			ready := false
 			if err == nil {
-				conn.Close()
+				for _, line := range strings.Split(string(out), "\n") {
+					if strings.TrimSpace(line) == fmt.Sprintf("process_id:%d", cmd.Process.Pid) {
+						ready = true
+						break
+					}
+				}
+			}
+			if ready {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -109,7 +126,7 @@ func testRedisCluster(t *testing.T) func(int) EvalFunc {
 	for _, p := range reserved {
 		args = append(args, net.JoinHostPort("127.0.0.1", strconv.Itoa(p.port)))
 	}
-	args = append(args, "--cluster-replicas", "0", "--cluster-yes")
+	args = append(args, "--cluster-replicas", strconv.Itoa(replicas), "--cluster-yes")
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, cli, args...).CombinedOutput(); err != nil {
@@ -129,7 +146,7 @@ func testRedisCluster(t *testing.T) func(int) EvalFunc {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	return func(node int) EvalFunc {
+	eval := func(node int) EvalFunc {
 		return func(ctx context.Context, script string, keys []string, args ...any) (any, error) {
 			argv := []string{"-h", "127.0.0.1", "-p", strconv.Itoa(reserved[node].port), "-c", "-e", "--json", "EVAL", script, strconv.Itoa(len(keys))}
 			argv = append(argv, keys...)
@@ -156,10 +173,15 @@ func testRedisCluster(t *testing.T) func(int) EvalFunc {
 			return value, nil
 		}
 	}
+	ports := make([]int, len(reserved))
+	for i, p := range reserved {
+		ports[i] = p.port
+	}
+	return &testCluster{ports: ports, processes: processes, cli: cli, eval: eval}
 }
 
 func TestRedisClusterCoordinatesWorkersAcrossNodes(t *testing.T) {
-	eval := testRedisCluster(t)
+	eval := startTestCluster(t, 0).eval
 	a, err := New(eval(0), Options{Namespace: "cluster-test"})
 	if err != nil {
 		t.Fatal(err)
@@ -198,5 +220,175 @@ func TestRedisClusterCoordinatesWorkersAcrossNodes(t *testing.T) {
 		t.Fatal("cluster admitted more requests than the shared bucket permits")
 	} else if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("unexpected error while waiting for shared bucket: %v", err)
+	}
+
+	oldPath, newPath := "/channels/555/messages", "/channels/555/pins"
+	for _, update := range []struct {
+		limiter *Limiter
+		path    string
+		info    ratelimit.Info
+	}{
+		{a, oldPath, ratelimit.Info{Bucket: "old", Remaining: 0, ResetAfter: 10 * time.Second}},
+		{b, newPath, ratelimit.Info{Bucket: "new", Remaining: 3, ResetAfter: 10 * time.Second}},
+		{a, oldPath, ratelimit.Info{Bucket: "new", Remaining: 2, ResetAfter: 10 * time.Second}},
+	} {
+		if err := update.limiter.UpdateRouteContext(context.Background(), "GET", update.path, update.info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocked3, cancel3 := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel3()
+	if release, err := b.AcquireRoute(blocked3, "GET", newPath); err == nil {
+		release()
+		t.Fatal("cluster lost the cooldown when the bucket changed")
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected error while waiting for migrated cooldown: %v", err)
+	}
+}
+
+func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) {
+	cluster := startTestCluster(t, 1)
+	client, err := New(cluster.eval(0), Options{Namespace: "cluster-failover"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/channels/123/messages"
+	if err := client.UpdateRouteContext(context.Background(), "GET", path, ratelimit.Info{Bucket: "bucket", Remaining: 0, ResetAfter: 2 * time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	command := func(node int, args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		argv := append([]string{"-h", "127.0.0.1", "-p", strconv.Itoa(cluster.ports[node]), "--raw"}, args...)
+		out, err := exec.CommandContext(ctx, cluster.cli, argv...).CombinedOutput()
+		return string(out), err
+	}
+	slotText, err := command(0, "CLUSTER", "KEYSLOT", client.keys[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot, err := strconv.Atoi(strings.TrimSpace(slotText))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodesText, err := command(0, "CLUSTER", "NODES")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type node struct {
+		id, primary string
+		index       int
+		master      bool
+		slots       []string
+	}
+	var nodes []node
+	for _, line := range strings.Split(nodesText, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 8 {
+			continue
+		}
+		address := strings.SplitN(strings.SplitN(fields[1], ",", 2)[0], "@", 2)[0]
+		_, portText, err := net.SplitHostPort(address)
+		if err != nil {
+			continue
+		}
+		port, _ := strconv.Atoi(portText)
+		index := -1
+		for i, candidate := range cluster.ports {
+			if candidate == port {
+				index = i
+			}
+		}
+		if index >= 0 {
+			nodes = append(nodes, node{id: fields[0], primary: fields[3], index: index, master: strings.Contains(fields[2], "master"), slots: fields[8:]})
+		}
+	}
+	owner := node{index: -1}
+	for _, n := range nodes {
+		if !n.master {
+			continue
+		}
+		for _, span := range n.slots {
+			bounds := strings.SplitN(span, "-", 2)
+			start, err := strconv.Atoi(bounds[0])
+			if err != nil {
+				continue
+			}
+			end := start
+			if len(bounds) == 2 {
+				end, _ = strconv.Atoi(bounds[1])
+			}
+			if slot >= start && slot <= end {
+				owner = n
+			}
+		}
+	}
+	if owner.index < 0 {
+		t.Fatal("could not identify the slot owner")
+	}
+	replica := node{index: -1}
+	for _, n := range nodes {
+		if !n.master && n.primary == owner.id {
+			replica = n
+			break
+		}
+	}
+	if replica.index < 0 {
+		t.Fatal("could not identify the owner's replica")
+	}
+	infoValue := func(info, key string) string {
+		for _, line := range strings.Split(info, "\n") {
+			if name, value, ok := strings.Cut(strings.TrimSpace(line), ":"); ok && name == key {
+				return value
+			}
+		}
+		return ""
+	}
+	primaryInfo, err := command(owner.index, "INFO", "replication")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetOffset, err := strconv.ParseInt(infoValue(primaryInfo, "master_repl_offset"), 10, 64)
+	if err != nil {
+		t.Fatalf("primary replication offset: %v", err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		info, err := command(replica.index, "INFO", "replication")
+		offset, _ := strconv.ParseInt(infoValue(info, "slave_repl_offset"), 10, 64)
+		if err == nil && infoValue(info, "master_link_status") == "up" && offset >= targetOffset {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replica did not catch up with the cooldown update")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := cluster.processes[owner.index].Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		info, e1 := command(replica.index, "INFO", "replication")
+		state, e2 := command(replica.index, "CLUSTER", "INFO")
+		if e1 == nil && e2 == nil && infoValue(info, "role") == "master" && strings.Contains(state, "cluster_state:ok") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replica was not automatically promoted")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	worker, err := New(cluster.eval(replica.index), Options{Namespace: "cluster-failover"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	if release, err := worker.AcquireRoute(ctx, "GET", path); !errors.Is(err, context.DeadlineExceeded) {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("failover lost the replicated cooldown: %v", err)
 	}
 }

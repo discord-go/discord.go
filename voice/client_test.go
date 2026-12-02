@@ -6,13 +6,98 @@ import (
 	"crypto/cipher"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/discord-go/discord.go/dave-go/godave"
 	"github.com/discord-go/discord.go/snowflake"
 )
+
+func TestAudioReadLoopContinuesAfterIdleTimeout(t *testing.T) {
+	var key [32]byte
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := NewRTPHeader(42, 960, 99)
+	packet, err := EncryptAEAD(key, header.Marshal(), []byte{1, 2, 3}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewClient(&mockConn{}, 1, 2, 3)
+	c.UDP = &UDPConnection{}
+	c.aead = aead
+	c.SSRCUsers[99] = "speaker"
+	var received int
+	c.OnAudioPacket = func(user string, sequence uint16, _ uint32, data []byte) {
+		received++
+		if user != "speaker" || sequence != 42 || string(data) != string([]byte{1, 2, 3}) {
+			t.Errorf("unexpected audio packet: %q %d %v", user, sequence, data)
+		}
+	}
+	reads := 0
+	c.audioReadLoopWithReader(func(*UDPConnection) ([]byte, error) {
+		reads++
+		switch reads {
+		case 1:
+			return nil, &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}
+		case 2:
+			return packet, nil
+		default:
+			return nil, io.EOF
+		}
+	})
+	if received != 1 || reads != 3 {
+		t.Fatalf("received %d packets after %d reads", received, reads)
+	}
+}
+
+func TestVoiceHandshakeContextUsesDefaultOrCallerDeadline(t *testing.T) {
+	before := time.Now()
+	ctx, cancel := voiceHandshakeContext(context.Background())
+	after := time.Now()
+	deadline, ok := ctx.Deadline()
+	if !ok || deadline.Before(before.Add(30*time.Second)) || deadline.After(after.Add(30*time.Second)) {
+		t.Fatalf("default handshake deadline = %v, present = %v", deadline, ok)
+	}
+	cancel()
+	parent, stopParent := context.WithTimeout(context.Background(), time.Minute)
+	defer stopParent()
+	ctx, cancel = voiceHandshakeContext(parent)
+	defer cancel()
+	got, _ := ctx.Deadline()
+	want, _ := parent.Deadline()
+	if !got.Equal(want) {
+		t.Fatalf("handshake deadline = %v, want caller deadline %v", got, want)
+	}
+}
+
+func TestAudioReadLoopStopsWhenUDPConnectionIsReplaced(t *testing.T) {
+	c := NewClient(&mockConn{}, 1, 2, 3)
+	c.UDP = &UDPConnection{}
+	reads := 0
+	c.audioReadLoopWithReader(func(*UDPConnection) ([]byte, error) {
+		reads++
+		if reads > 1 {
+			return nil, io.EOF
+		}
+		c.mu.Lock()
+		c.UDP = &UDPConnection{}
+		c.mu.Unlock()
+		return nil, &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}
+	})
+	if reads != 1 {
+		t.Fatalf("old audio loop read the replacement connection: %d reads", reads)
+	}
+}
 
 type transitionSession struct {
 	godave.Session
@@ -77,6 +162,20 @@ type mockConn struct {
 
 type blockingVoiceConn struct {
 	closed chan struct{}
+}
+
+type closeTrackingVoiceConn struct {
+	*mockConn
+	closedNotify chan struct{}
+	once         sync.Once
+}
+
+func (c *closeTrackingVoiceConn) Close() error {
+	c.once.Do(func() {
+		_ = c.mockConn.Close()
+		close(c.closedNotify)
+	})
+	return nil
 }
 
 func (c *blockingVoiceConn) Read() ([]byte, error) {
@@ -253,6 +352,34 @@ func TestClient_ConnectNegotiatedVersionZero(t *testing.T) {
 	json.Unmarshal(conn.writeData[1], &p)
 	if p.Op != SelectProtocol {
 		t.Errorf("expected SelectProtocol, got %d", p.Op)
+	}
+}
+
+func TestConnectContextCancellationAfterSuccessKeepsConnection(t *testing.T) {
+	ip, port, cleanup := startLocalUDPServer(t)
+	defer cleanup()
+	conn := &closeTrackingVoiceConn{mockConn: &mockConn{
+		readData: [][]byte{
+			buildPayload(Hello, HelloData{HeartbeatInterval: 1000}),
+			buildPayload(Ready, ReadyData{IP: ip, Port: port, SSRC: 1234, Modes: []string{"aead_aes256_gcm_rtpsize"}}),
+			buildPayload(SessionDescription, SessionDescriptionData{SecretKey: make([]byte, 32)}),
+		},
+		blockRead: make(chan struct{}),
+	}, closedNotify: make(chan struct{})}
+	defer close(conn.blockRead)
+	c := NewClient(conn, 1, 2, 3)
+	c.Token = "test-negotiated-version-zero"
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := c.Connect(ctx); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer c.Disconnect()
+	cancel()
+	select {
+	case <-conn.closedNotify:
+		t.Fatal("canceling the completed handshake closed the voice connection")
+	case <-time.After(30 * time.Millisecond):
 	}
 }
 

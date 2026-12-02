@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,17 +65,36 @@ func testRedis(t *testing.T) EvalFunc {
 		t.Skip("redis-cli is not installed")
 	}
 	dir := t.TempDir()
-	socket := filepath.Join(dir, "redis.sock")
-	cmd := exec.Command(server, "--port", "0", "--unixsocket", socket, "--unixsocketperm", "700", "--dir", dir, "--save", "", "--appendonly", "no")
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(server, "--bind", "127.0.0.1", "--port", port, "--protected-mode", "yes", "--dir", dir, "--save", "", "--appendonly", "no")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		conn, err := net.DialTimeout("unix", socket, 50*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		out, err := exec.CommandContext(ctx, cli, "-h", "127.0.0.1", "-p", port, "--raw", "INFO", "server").Output()
+		cancel()
+		// Another process could claim the port after the listener closes.
+		// Never run test commands against a server we did not start.
+		ready := false
 		if err == nil {
-			conn.Close()
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.TrimSpace(line) == fmt.Sprintf("process_id:%d", cmd.Process.Pid) {
+					ready = true
+					break
+				}
+			}
+		}
+		if ready {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -85,7 +103,7 @@ func testRedis(t *testing.T) EvalFunc {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return func(ctx context.Context, script string, keys []string, args ...any) (any, error) {
-		argv := []string{"-s", socket, "--json", "EVAL", script, strconv.Itoa(len(keys))}
+		argv := []string{"-h", "127.0.0.1", "-p", port, "--json", "EVAL", script, strconv.Itoa(len(keys))}
 		argv = append(argv, keys...)
 		for _, arg := range args {
 			argv = append(argv, fmt.Sprint(arg))
@@ -163,6 +181,39 @@ func TestDistributedReservationsAndCooldown(t *testing.T) {
 	defer globalCancel()
 	if _, err := second.AcquireRoute(globalCtx, "GET", "/guilds/9"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("global cooldown: %v", err)
+	}
+}
+
+func TestDistributedBucketChangePreservesSharedCooldown(t *testing.T) {
+	eval := testRedis(t)
+	a, err := New(eval, Options{Namespace: "bucket-change"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := New(eval, Options{Namespace: "bucket-change"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := "/channels/1/messages", "/channels/1/pins"
+	for _, update := range []struct {
+		path string
+		info ratelimit.Info
+	}{
+		{first, ratelimit.Info{Bucket: "old", Remaining: 0, ResetAfter: 2 * time.Second}},
+		{second, ratelimit.Info{Bucket: "new", Remaining: 3, ResetAfter: 2 * time.Second}},
+		{first, ratelimit.Info{Bucket: "new", Remaining: 2, ResetAfter: 2 * time.Second}},
+	} {
+		if err := a.UpdateRouteContext(context.Background(), "GET", update.path, update.info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if release, err := b.AcquireRoute(ctx, "GET", second); !errors.Is(err, context.DeadlineExceeded) {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("shared bucket ignored the migrated cooldown: %v", err)
 	}
 }
 

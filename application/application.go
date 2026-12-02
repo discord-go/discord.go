@@ -11,47 +11,69 @@ import (
 
 // Application represents a Discord application.
 type Application struct {
-	ID                                snowflake.ID                     `json:"id,string"`
-	Name                              string                           `json:"name"`
-	Icon                              *string                          `json:"icon"`
-	IconHash                          *string                          `json:"icon_hash,omitempty"`
-	Description                       string                           `json:"description"`
-	RPCOrigins                        []string                         `json:"rpc_origins,omitempty"`
-	BotPublic                         bool                             `json:"bot_public"`
-	BotRequireCodeGrant               bool                             `json:"bot_require_code_grant"`
-	Bot                               *users.User                      `json:"bot,omitempty"`
-	TermsOfServiceURL                 string                           `json:"terms_of_service_url,omitempty"`
-	PrivacyPolicyURL                  string                           `json:"privacy_policy_url,omitempty"`
-	Owner                             *users.User                      `json:"owner,omitempty"`
-	VerifyKey                         string                           `json:"verify_key"`
-	Team                              *Team                            `json:"team"`
-	GuildID                           snowflake.ID                     `json:"guild_id,string,omitempty"`
-	PrimarySKUID                      snowflake.ID                     `json:"primary_sku_id,string,omitempty"`
-	Slug                              string                           `json:"slug,omitempty"`
-	CoverImage                        *string                          `json:"cover_image,omitempty"`
-	Flags                             int                              `json:"flags,omitempty"`
-	ApproximateGuildCount             int                              `json:"approximate_guild_count,omitempty"`
-	RedirectURIs                      []string                         `json:"redirect_uris,omitempty"`
-	InteractionsEndpointURL           string                           `json:"interactions_endpoint_url,omitempty"`
-	RoleConnectionsVerificationURL    string                           `json:"role_connections_verification_url,omitempty"`
-	Tags                              []string                         `json:"tags,omitempty"`
-	CustomInstallURL                  string                           `json:"custom_install_url,omitempty"`
-	ApproximateUserInstallCount       int                              `json:"approximate_user_install_count,omitempty"`
-	ApproximateUserAuthorizationCount int                              `json:"approximate_user_authorization_count,omitempty"`
-	IntegrationTypes                  []int                            `json:"integration_types,omitempty"`
-	InstallParams                     *InstallParams                   `json:"install_params,omitempty"`
-	ExplicitContentFilter             int                              `json:"explicit_content_filter,omitempty"`
-	Summary                           string                           `json:"summary,omitempty"`
-	Guild                             *struct{}                        `json:"guild,omitempty"`
-	FlagsNew                          int                              `json:"flags_new,omitempty"` // Discord string bitfield, limited by int width.
-	IntegrationTypesConfig            map[string]IntegrationTypeConfig `json:"integration_types_config,omitempty"`
-	EventWebhooksURL                  string                           `json:"event_webhooks_url,omitempty"`
-	EventWebhooksStatus               int                              `json:"event_webhooks_status,omitempty"`
+	ID                                snowflake.ID   `json:"id,string"`
+	Name                              string         `json:"name"`
+	Icon                              *string        `json:"icon"`
+	IconHash                          *string        `json:"icon_hash,omitempty"`
+	Description                       string         `json:"description"`
+	RPCOrigins                        []string       `json:"rpc_origins,omitempty"`
+	BotPublic                         bool           `json:"bot_public"`
+	BotRequireCodeGrant               bool           `json:"bot_require_code_grant"`
+	Bot                               *users.User    `json:"bot,omitempty"`
+	TermsOfServiceURL                 string         `json:"terms_of_service_url,omitempty"`
+	PrivacyPolicyURL                  string         `json:"privacy_policy_url,omitempty"`
+	Owner                             *users.User    `json:"owner,omitempty"`
+	VerifyKey                         string         `json:"verify_key"`
+	Team                              *Team          `json:"team"`
+	GuildID                           snowflake.ID   `json:"guild_id,string,omitempty"`
+	PrimarySKUID                      snowflake.ID   `json:"primary_sku_id,string,omitempty"`
+	Slug                              string         `json:"slug,omitempty"`
+	CoverImage                        *string        `json:"cover_image,omitempty"`
+	Flags                             int            `json:"flags,omitempty"`
+	ApproximateGuildCount             int            `json:"approximate_guild_count,omitempty"`
+	RedirectURIs                      []string       `json:"redirect_uris,omitempty"`
+	InteractionsEndpointURL           string         `json:"interactions_endpoint_url,omitempty"`
+	RoleConnectionsVerificationURL    string         `json:"role_connections_verification_url,omitempty"`
+	Tags                              []string       `json:"tags,omitempty"`
+	CustomInstallURL                  string         `json:"custom_install_url,omitempty"`
+	ApproximateUserInstallCount       int            `json:"approximate_user_install_count,omitempty"`
+	ApproximateUserAuthorizationCount int            `json:"approximate_user_authorization_count,omitempty"`
+	IntegrationTypes                  []int          `json:"integration_types,omitempty"`
+	InstallParams                     *InstallParams `json:"install_params,omitempty"`
+	ExplicitContentFilter             int            `json:"explicit_content_filter,omitempty"`
+	Summary                           string         `json:"summary,omitempty"`
+	Guild                             *struct{}      `json:"guild,omitempty"`
+	// FlagsNew is the legacy, platform-sized representation of flags_new.
+	// Use FlagsNewValue to read the complete bitfield on all architectures.
+	FlagsNew int `json:"flags_new,omitempty"`
+	// FlagsNew64 contains the complete value last decoded or set with SetFlagsNew.
+	// Direct changes to FlagsNew do not update this field; use FlagsNewValue.
+	FlagsNew64             uint64                           `json:"-"`
+	IntegrationTypesConfig map[string]IntegrationTypeConfig `json:"integration_types_config,omitempty"`
+	EventWebhooksURL       string                           `json:"event_webhooks_url,omitempty"`
+	EventWebhooksStatus    int                              `json:"event_webhooks_status,omitempty"`
 	// EventWebhooksTypes contains legacy numeric event values.
 	// Deprecated: Discord sends event type names; use EventWebhookTypeNames.
 	EventWebhooksTypes []int `json:"event_webhooks_types,omitempty"`
 	// EventWebhookTypeNames contains the string event types sent by Discord.
 	EventWebhookTypeNames []string `json:"-"`
+}
+
+// FlagsNewValue returns the full flags_new bitfield. If FlagsNew differs from
+// the representable bits of the saved value, the legacy field takes precedence.
+// Use SetFlagsNew to replace or clear a bitfield that exceeds int's range.
+func (a Application) FlagsNewValue() uint64 {
+	maxInt := uint64(^uint(0) >> 1)
+	if a.FlagsNew64 > maxInt && a.FlagsNew == int(a.FlagsNew64&maxInt) {
+		return a.FlagsNew64
+	}
+	return uint64(a.FlagsNew)
+}
+
+// SetFlagsNew sets the full bitfield and updates the representable legacy bits.
+func (a *Application) SetFlagsNew(flags uint64) {
+	a.FlagsNew64 = flags
+	a.FlagsNew = int(flags & uint64(^uint(0)>>1))
 }
 
 // UnmarshalJSON accepts Discord's string-encoded flags_new as well as the
@@ -91,32 +113,52 @@ func (a *Application) UnmarshalJSON(data []byte) error {
 	if len(aux.FlagsNew) == 0 || string(aux.FlagsNew) == "null" {
 		return nil
 	}
+	value := string(aux.FlagsNew)
 	if aux.FlagsNew[0] == '"' {
-		var value string
 		if err := json.Unmarshal(aux.FlagsNew, &value); err != nil {
 			return err
 		}
+	}
+	if len(value) > 0 && value[0] == '-' {
 		flags, err := strconv.ParseInt(value, 10, strconv.IntSize)
 		if err != nil {
 			return err
 		}
 		a.FlagsNew = int(flags)
+		a.FlagsNew64 = uint64(flags)
 		return nil
 	}
-	return json.Unmarshal(aux.FlagsNew, &a.FlagsNew)
+	flags, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return err
+	}
+	a.SetFlagsNew(flags)
+	return nil
 }
 
 // MarshalJSON retains legacy numeric webhook values while preferring string
 // event names when they are provided.
 func (a Application) MarshalJSON() ([]byte, error) {
 	type alias Application
-	if a.EventWebhookTypeNames == nil {
-		return json.Marshal(alias(a))
+	var flags any
+	if a.FlagsNew < 0 {
+		flags = a.FlagsNew
+	} else if value := a.FlagsNewValue(); value != 0 {
+		flags = value
+	}
+	var webhookTypes any
+	if a.EventWebhookTypeNames != nil {
+		if len(a.EventWebhookTypeNames) != 0 {
+			webhookTypes = a.EventWebhookTypeNames
+		}
+	} else if len(a.EventWebhooksTypes) != 0 {
+		webhookTypes = a.EventWebhooksTypes
 	}
 	return json.Marshal(struct {
-		WebhookTypes []string `json:"event_webhooks_types,omitempty"`
+		FlagsNew     any `json:"flags_new,omitempty"`
+		WebhookTypes any `json:"event_webhooks_types,omitempty"`
 		*alias
-	}{WebhookTypes: a.EventWebhookTypeNames, alias: (*alias)(&a)})
+	}{FlagsNew: flags, WebhookTypes: webhookTypes, alias: (*alias)(&a)})
 }
 
 type InstallParams struct {

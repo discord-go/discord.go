@@ -3,6 +3,41 @@
 All notable changes to discord.go are documented here. The format follows
 Keep a Changelog, and versions use the repository's `vX.Y.Z-<codename>` tags.
 
+## [v0.19.3-fuzz] - 2026-12-02
+
+[v0.19.3-fuzz]: https://github.com/discord-go/discord.go/compare/v0.19.2-fuzz...v0.19.3-fuzz
+
+### Fixed
+
+- Keep active REST cooldowns when a route is associated with a new bucket,
+  including when out-of-order responses or concurrent updates change its ID.
+- Recheck global cooldowns after token waits, including waits without a route.
+- Decode and round-trip full-width application `flags_new` values on 32-bit
+  systems. `FlagsNewValue` and `SetFlagsNew` preserve the legacy `int` field.
+- Continue receiving voice audio after an idle UDP read timeout, and bound a
+  voice handshake without a caller-supplied deadline to 30 seconds.
+- Buffer a small window of recorder packets to handle reordering, conceal
+  short missing gaps, and correct recent gap counts when late packets arrive.
+
+### Changed
+
+- Run isolated Redis integration tests over loopback TCP so they can also run
+  on systems where Unix sockets are unavailable.
+- Test the Go core modules on Windows and macOS with both Go 1.22 and Go 1.26.
+- Add `MemoryStore.PruneExpired` for reclaiming expired bucket states, and
+  test Redis cooldowns across controlled and automatic replicated failover.
+
+### Compatibility and verification
+
+- Go 1.22 remains the minimum. The release uses `dave-go v0.2.4`,
+  `dave-go/mls-go v0.2.4`, and `dave-go/godave v0.2.1`.
+- Live synthetic voice playback and recording were exercised with two bots.
+  Packet gaps and an intermittent DAVE handshake stall remain under
+  investigation; loss concealment does not recover missing packets. See
+  `docs/examples/templates/voice-test-results.md`.
+- Redis failover checks require replicated state; lost writes, network
+  partitions, and cross-host deployments remain unverified.
+
 ## [v0.19.2-fuzz] - 2026-11-28
 
 [v0.19.2-fuzz]: https://github.com/discord-go/discord.go/compare/v0.19.1-fuzz...v0.19.2-fuzz

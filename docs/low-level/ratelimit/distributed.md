@@ -46,8 +46,11 @@ cooldowns to expire, and then start the new workers with a new namespace.
 
 Cluster deployments require an evaluator that follows Redis Cluster redirects.
 The integration suite checks two clients connected through different nodes of
-an isolated three-primary local cluster. It does not test replication,
-failover, network partitions, or independent hosts.
+an isolated three-primary local cluster. A six-node cluster test kills a
+primary after confirming replication and verifies its replica is automatically
+promoted with the route cooldown intact. A separate single-primary test checks
+route and global cooldowns after controlled replica promotion. These tests do
+not cover lost writes, network partitions, or independent hosts.
 
 ## Operational requirements
 

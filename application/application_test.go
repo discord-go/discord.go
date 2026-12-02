@@ -77,6 +77,62 @@ func TestApplicationFlagsNewFormats(t *testing.T) {
 	}
 }
 
+func TestApplicationFlagsNewFullWidth(t *testing.T) {
+	const value uint64 = 1<<40 | 5
+	for _, payload := range []string{`{"flags_new":"1099511627781"}`, `{"flags_new":1099511627781}`} {
+		var app Application
+		if err := json.Unmarshal([]byte(payload), &app); err != nil {
+			t.Fatalf("decode %s: %v", payload, err)
+		}
+		if app.FlagsNew64 != value || app.FlagsNewValue() != value {
+			t.Fatalf("flags = %d, full = %d", app.FlagsNewValue(), app.FlagsNew64)
+		}
+		encoded, err := json.Marshal(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var roundTrip Application
+		if err := json.Unmarshal(encoded, &roundTrip); err != nil || roundTrip.FlagsNewValue() != value {
+			t.Fatalf("round trip %s: %d, %v", encoded, roundTrip.FlagsNewValue(), err)
+		}
+		app.FlagsNew |= 2
+		if got := app.FlagsNewValue(); got != uint64(app.FlagsNew) {
+			t.Fatalf("legacy field edit ignored: %d", got)
+		}
+	}
+	var app Application
+	app.SetFlagsNew(^uint64(0))
+	app.EventWebhookTypeNames = []string{"ENTITLEMENT_CREATE"}
+	encoded, err := json.Marshal(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Application
+	if err := json.Unmarshal(encoded, &decoded); err != nil || decoded.FlagsNewValue() != ^uint64(0) || !reflect.DeepEqual(decoded.EventWebhookTypeNames, app.EventWebhookTypeNames) {
+		t.Fatalf("maximum bitfield round trip %s: %d, %v", encoded, decoded.FlagsNewValue(), err)
+	}
+	app.SetFlagsNew(0)
+	encoded, err = json.Marshal(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var empty map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &empty); err != nil || empty["flags_new"] != nil {
+		t.Fatalf("zero flags were not omitted: %s, %v", encoded, err)
+	}
+	if err := json.Unmarshal([]byte(`{"flags_new":-1}`), &app); err != nil || app.FlagsNew != -1 {
+		t.Fatalf("legacy negative value: %d, %v", app.FlagsNew, err)
+	}
+	encoded, err = json.Marshal(app)
+	if err != nil || !json.Valid(encoded) {
+		t.Fatalf("encode legacy negative value: %s, %v", encoded, err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &raw); err != nil || string(raw["flags_new"]) != "-1" {
+		t.Fatalf("legacy negative value encoded as %s: %v", raw["flags_new"], err)
+	}
+}
+
 func TestApplicationUnmarshal(t *testing.T) {
 	data := []byte(`{
 		"id": "123456789012345678",

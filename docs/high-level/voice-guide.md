@@ -105,6 +105,10 @@ voiceClient.OnAudioPacket = func(userID string, sequence uint16, timestamp uint3
 }
 ```
 
+The callback runs on the UDP read loop, so expensive decoding or disk writes
+can delay reception. Copy frames to a bounded worker queue if processing may
+block, and use sequence numbers to account for reordering and packet loss.
+
 ## DAVE Protocol
 
 DAVE (Discord Audio Visual End-to-end) provides MLS-based end-to-end encryption

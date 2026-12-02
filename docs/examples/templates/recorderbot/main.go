@@ -65,12 +65,15 @@ type packetStats struct {
 	seen, lastReport             time.Time
 	lastSequence                 uint16
 	received, missing, reordered uint64
+	pendingMissing               map[uint16]struct{}
 }
 
 type wavFile struct {
 	file      *os.File
 	decoder   *gopus.Decoder
 	dataBytes uint32
+	frameSize int
+	reorder   packetReorder
 }
 
 func newRecorder(dir string) *recorder {
@@ -95,6 +98,12 @@ func (r *recorder) stop() {
 	defer r.mu.Unlock()
 	r.active = false
 	for id, wf := range r.files {
+		if err := wf.reorder.flush(wf.writeOpus); err != nil {
+			log.Printf("flush recording for user %s: %v", id, err)
+		}
+		if r.stats != nil && id == r.speakerID {
+			log.Printf("voice test recorder stats: concealed=%d too_late=%d", wf.reorder.concealed, wf.reorder.tooLate)
+		}
 		_ = finishWAV(wf)
 		delete(r.files, id)
 	}
@@ -114,7 +123,7 @@ func (r *recorder) setVoice(guildID snowflake.ID, vc *voice.Client) {
 	r.voices[guildID] = vc
 }
 
-func (r *recorder) write(userID string, opus []byte) error {
+func (r *recorder) write(userID string, sequence uint16, opus []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.active {
@@ -145,9 +154,23 @@ func (r *recorder) write(userID string, opus []byte) error {
 		}
 		r.files[userID] = wf
 	}
-	pcm, err := wf.decoder.Decode(opus, 5760, false)
+	return wf.reorder.push(sequence, opus, wf.writeOpus)
+}
+
+func (wf *wavFile) writeOpus(opus []byte) error {
+	frameSize := 5760
+	if len(opus) == 0 {
+		frameSize = wf.frameSize
+		if frameSize == 0 {
+			frameSize = 960
+		}
+	}
+	pcm, err := wf.decoder.Decode(opus, frameSize, false)
 	if err != nil {
 		return err
+	}
+	if len(opus) != 0 {
+		wf.frameSize = len(pcm) / 2
 	}
 	buf := make([]byte, len(pcm)*2)
 	for i, sample := range pcm {
@@ -175,8 +198,30 @@ func (r *recorder) observePacket(userID string, sequence uint16) {
 		switch {
 		case delta == 0 || delta >= 1<<15:
 			s.reordered++
+			if _, ok := s.pendingMissing[sequence]; ok {
+				delete(s.pendingMissing, sequence)
+				s.missing--
+			}
 		default:
 			s.missing += uint64(delta - 1)
+			if delta > 1 && s.pendingMissing == nil {
+				s.pendingMissing = make(map[uint16]struct{})
+			}
+			// Retain a bounded window of recent gaps so late arrivals do not
+			// remain counted as missing. Older gaps remain in the total.
+			const window = 256
+			if delta == 1 {
+				delete(s.pendingMissing, sequence-(window+1))
+			} else {
+				for missing := range s.pendingMissing {
+					if uint16(sequence-missing) > window {
+						delete(s.pendingMissing, missing)
+					}
+				}
+			}
+			for offset := uint16(1); offset < delta && offset <= window; offset++ {
+				s.pendingMissing[sequence-offset] = struct{}{}
+			}
 			s.lastSequence = sequence
 		}
 	}
@@ -425,7 +470,7 @@ func connectRecorder(rec *recorder, vsu voiceServerUpdate, botID snowflake.ID, m
 	vc.SessionID, vc.Token, vc.Endpoint = sessionID, vsu.Token, endpoint
 	vc.OnAudioPacket = func(userID string, sequence uint16, _ uint32, opus []byte) {
 		rec.observePacket(userID, sequence)
-		if err := rec.write(userID, opus); err != nil {
+		if err := rec.write(userID, sequence, opus); err != nil {
 			log.Printf("decode/write audio for user %s: %v", userID, err)
 		}
 	}

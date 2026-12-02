@@ -18,11 +18,20 @@ remaining and reset time.
 `NewLimiter(store)` creates a limiter. It applies a 50-request-per-second
 global limit per limiter using `golang.org/x/time/rate.Limiter` (a token
 bucket) and tracks route locks. The token bucket allows concurrent goroutines
-to reserve tokens in parallel without serializing through a global mutex.
+to reserve tokens in parallel without serializing through a global mutex. Its
+burst capacity permits short bursts and does not enforce a strict rolling
+50-request window.
 Once a response supplies a bucket hash, routes with the same hash and major
-resource share state. `Wait` honors context cancellation while sleeping for
-global or bucket resets; unknown buckets proceed immediately. `Update`
-records the parsed response and global reset.
+resource share state. Active cooldowns are carried over if a route's bucket
+hash changes. `Wait` honors context cancellation while sleeping for global or
+bucket resets; unknown buckets proceed immediately. `Update` records the
+parsed response and global reset.
+
+Interaction requests currently use the same limiter and global budget as
+other REST calls. Discord exempts interaction endpoints from the bot global
+limit, but unauthenticated requests can be subject to an IP-wide limit. The
+library does not yet separate these scopes; sharing one limiter is conservative
+for a single client but does not coordinate an IP budget across other processes.
 
 ## Quick Start
 
@@ -87,10 +96,11 @@ Share one limiter among REST clients that share a token and process. Keep route
 keys consistent. Treat the memory limiter as coordination, not a guarantee
 against a server-side limit; Discord can change buckets and scopes.
 
-The in-memory limiter uses a fixed number of shared locks, but retains route
-mappings and bucket state for its lifetime. Long-running clients that encounter
-many distinct paths should monitor memory use; automatic eviction of those
-entries is not currently implemented.
+The in-memory limiter uses a fixed number of shared locks. Applications that
+retain a `MemoryStore` can call `store.PruneExpired()` periodically to remove
+bucket states whose reset time has passed; active cooldowns are preserved.
+This does not remove route mappings or impose a hard memory limit. Long-running
+clients that encounter many distinct paths should monitor memory use.
 
 ## Common Mistakes
 

@@ -77,37 +77,49 @@ func NewLimiter(store Store) Limiter {
 	}
 }
 
-func (l *limiter) getBucketLock(bucket string) *sync.Mutex {
+func (l *limiter) bucketLockIndex(bucket string) uint64 {
 	// FNV-1a hashes without allocation and maps the same key to the same lock.
 	var hash uint64 = 14695981039346656037
 	for i := 0; i < len(bucket); i++ {
 		hash ^= uint64(bucket[i])
 		hash *= 1099511628211
 	}
-	return &l.bucketLocks[hash%uint64(len(l.bucketLocks))]
+	return hash % uint64(len(l.bucketLocks))
+}
+
+func (l *limiter) getBucketLock(bucket string) *sync.Mutex {
+	return &l.bucketLocks[l.bucketLockIndex(bucket)]
+}
+
+// lockBucketPair locks both stripes in a consistent order, including when
+// two keys happen to share a stripe. This makes route-to-bucket migration
+// atomic with reservations using either key.
+func (l *limiter) lockBucketPair(first, second string) (uint64, uint64) {
+	a, b := l.bucketLockIndex(first), l.bucketLockIndex(second)
+	if a > b {
+		a, b = b, a
+	}
+	l.bucketLocks[a].Lock()
+	if a != b {
+		l.bucketLocks[b].Lock()
+	}
+	return a, b
+}
+
+func (l *limiter) unlockBucketPair(a, b uint64) {
+	if a != b {
+		l.bucketLocks[b].Unlock()
+	}
+	l.bucketLocks[a].Unlock()
 }
 
 func (l *limiter) Wait(ctx context.Context, bucket string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// 1. Check global rate limit before locking bucket
-	l.globalMu.RLock()
-	globalReset := l.globalReset
-	l.globalMu.RUnlock()
-
-	if now := time.Now(); globalReset.After(now) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(globalReset.Sub(now)):
-		}
-	}
-
-	// Enforce 50 requests/second global limit using a token bucket.
-	// rate.Limiter.Wait blocks until a token is available, without
-	// holding a global mutex during the wait.
-	if err := l.globalLimiter.Wait(ctx); err != nil {
+	// Recheck the global cooldown after waiting for a token: another response
+	// may have imposed or extended a cooldown while this request was queued.
+	if err := l.waitGlobalAdmission(ctx); err != nil {
 		return err
 	}
 
@@ -115,51 +127,28 @@ func (l *limiter) Wait(ctx context.Context, bucket string) error {
 		return nil
 	}
 
-	// 2. Lock the specific bucket
-	storeKey := bucket
-	if hash, ok := l.routeToHash.Load(bucket); ok {
-		storeKey = hash.(string)
-	}
-
-	mu := l.getBucketLock(storeKey)
-	mu.Lock()
-
-	// 3. Check global limit again in case it was updated while waiting for bucket lock
-	l.globalMu.RLock()
-	globalReset = l.globalReset
-	l.globalMu.RUnlock()
-
-	if now := time.Now(); globalReset.After(now) {
-		mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(globalReset.Sub(now)):
-		}
-		return l.waitBucket(ctx, storeKey)
-	}
-	return l.waitBucketLocked(ctx, storeKey, mu)
-}
-
-func (l *limiter) waitBucket(ctx context.Context, key string) error {
-	mu := l.getBucketLock(key)
-	mu.Lock()
-	return l.waitBucketLocked(ctx, key, mu)
-}
-
-func (l *limiter) waitBucketLocked(ctx context.Context, key string, mu *sync.Mutex) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key := bucket
+		if hash, ok := l.routeToHash.Load(bucket); ok {
+			key = hash.(string)
+		}
+		mu := l.getBucketLock(key)
+		mu.Lock()
+		if hash, ok := l.routeToHash.Load(bucket); ok && hash.(string) != key {
+			mu.Unlock()
+			continue
+		}
 		l.globalMu.RLock()
 		globalReset := l.globalReset
 		l.globalMu.RUnlock()
 		if delay := time.Until(globalReset); delay > 0 {
 			mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(delay):
+			if err := waitDuration(ctx, delay); err != nil {
+				return err
 			}
-			mu.Lock()
 			continue
 		}
 		state, ok := l.store.Get(key)
@@ -178,12 +167,9 @@ func (l *limiter) waitBucketLocked(ctx context.Context, key string, mu *sync.Mut
 		}
 		delay := state.Reset.Sub(now)
 		mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
+		if err := waitDuration(ctx, delay); err != nil {
+			return err
 		}
-		mu.Lock()
 	}
 }
 
@@ -381,35 +367,48 @@ func (l *limiter) update(bucket, major string, info Info) {
 	}
 
 	if bucket != "" {
-		storeKey := bucket
-		if info.Bucket != "" {
-			storeKey = "bucket:" + info.Bucket + ":" + major
-		} else if hash, ok := l.routeToHash.Load(bucket); ok {
-			storeKey = hash.(string)
-		}
-
-		mu := l.getBucketLock(storeKey)
-		mu.Lock()
-		defer mu.Unlock()
-
-		state := BucketState{
-			Remaining: info.Remaining,
-			Reset:     reset,
-		}
-		// In-flight responses can arrive out of order. Keep the lower
-		// remaining count until the known window has expired.
-		if previous, ok := l.store.Get(storeKey); ok && previous.Reset.After(time.Now()) {
-			if previous.Remaining < state.Remaining {
-				state.Remaining = previous.Remaining
+		for {
+			oldKey := bucket
+			if hash, ok := l.routeToHash.Load(bucket); ok {
+				oldKey = hash.(string)
 			}
-			if previous.Reset.After(state.Reset) {
-				state.Reset = previous.Reset
+			storeKey := oldKey
+			if info.Bucket != "" {
+				storeKey = "bucket:" + info.Bucket + ":" + major
 			}
-		}
-
-		l.store.Put(storeKey, state)
-		if info.Bucket != "" {
-			l.routeToHash.Store(bucket, storeKey)
+			first, second := l.lockBucketPair(oldKey, storeKey)
+			// Another response may have changed the mapping while we waited.
+			currentKey := bucket
+			if hash, ok := l.routeToHash.Load(bucket); ok {
+				currentKey = hash.(string)
+			}
+			if currentKey != oldKey {
+				l.unlockBucketPair(first, second)
+				continue
+			}
+			state := BucketState{Remaining: info.Remaining, Reset: reset}
+			now := time.Now()
+			// In-flight responses can arrive out of order. Keep the most
+			// restrictive live state, including when the bucket ID changes.
+			for i, key := range []string{oldKey, storeKey} {
+				if i == 1 && oldKey == storeKey {
+					continue
+				}
+				if previous, ok := l.store.Get(key); ok && previous.Reset.After(now) {
+					if previous.Remaining < state.Remaining {
+						state.Remaining = previous.Remaining
+					}
+					if previous.Reset.After(state.Reset) {
+						state.Reset = previous.Reset
+					}
+				}
+			}
+			l.store.Put(storeKey, state)
+			if info.Bucket != "" {
+				l.routeToHash.Store(bucket, storeKey)
+			}
+			l.unlockBucketPair(first, second)
+			break
 		}
 	}
 }
