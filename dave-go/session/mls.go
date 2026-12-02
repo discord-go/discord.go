@@ -871,6 +871,9 @@ func (s *Session) invalidateAndResendKeyPackageLocked() {
 // Retry the invalid-commit signal a bounded number of times, then surface
 // the failure. Must be called with s.mu held.
 func (s *Session) watchRecoveryLocked() {
+	if s.shutdownCtx.Err() != nil {
+		return
+	}
 	if s.recoveryAttempts >= maxRecoveryAttempts {
 		s.logger.Error("session did not recover after repeated invalidations; a full voice reconnect is required",
 			"attempts", s.recoveryAttempts)
@@ -884,7 +887,7 @@ func (s *Session) watchRecoveryLocked() {
 	transitionID := s.pendingTransitionID
 	attempt := s.recoveryAttempts
 	timeout := s.recoveryTimeout
-	go func() {
+	s.startWatchdog(func() {
 		select {
 		case <-ready:
 			// Epoch activated (or a newer invalidation took over supervision).
@@ -910,8 +913,11 @@ func (s *Session) watchRecoveryLocked() {
 		if s.callbacks != nil {
 			_ = s.callbacks.SendInvalidCommitWelcome(transitionID)
 		}
+		if s.shutdownCtx.Err() != nil {
+			return
+		}
 		s.invalidateAndResendKeyPackageLocked()
-	}()
+	})
 }
 
 func (s *Session) commitProposalsLocked() error {
@@ -1028,7 +1034,7 @@ func (s *Session) commitProposalsLocked() error {
 	ready := s.epochReady
 	transitionID := s.pendingTransitionID
 	timeout := s.recoveryTimeout
-	go func() {
+	s.startWatchdog(func() {
 		select {
 		case <-ready:
 			// Epoch activated normally — nothing to do.
@@ -1050,8 +1056,11 @@ func (s *Session) commitProposalsLocked() error {
 		if s.callbacks != nil {
 			_ = s.callbacks.SendInvalidCommitWelcome(transitionID)
 		}
+		if s.shutdownCtx.Err() != nil {
+			return
+		}
 		s.invalidateAndResendKeyPackageLocked()
-	}()
+	})
 
 	return nil
 }

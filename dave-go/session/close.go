@@ -27,10 +27,38 @@ var _ io.Closer = (*Session)(nil)
 func (s *Session) Close() error {
 	s.shutdownOnce.Do(func() {
 		s.shutdownCancel()
-		close(s.shutdownDone)
+		s.shutdownMu.Lock()
+		s.shutdownClosed = true
+		if s.watchdogs == 0 {
+			close(s.shutdownDone)
+		}
+		s.shutdownMu.Unlock()
 	})
 
 	return nil
+}
+
+// startWatchdog registers a worker before launching it, so shutdown can wait
+// for all workers without racing a new registration after Close.
+func (s *Session) startWatchdog(watch func()) {
+	s.shutdownMu.Lock()
+	if s.shutdownClosed {
+		s.shutdownMu.Unlock()
+		return
+	}
+	s.watchdogs++
+	s.shutdownMu.Unlock()
+	go func() {
+		defer func() {
+			s.shutdownMu.Lock()
+			s.watchdogs--
+			if s.shutdownClosed && s.watchdogs == 0 {
+				close(s.shutdownDone)
+			}
+			s.shutdownMu.Unlock()
+		}()
+		watch()
+	}()
 }
 
 // WaitShutdown blocks until every watchdog spawned before Close() has

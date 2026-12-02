@@ -4,11 +4,87 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/discord-go/discord.go/dave-go/godave"
 )
+
+type blockingRecoveryCallbacks struct {
+	testCallbacks
+	started  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	packages atomic.Int32
+}
+
+func (c *blockingRecoveryCallbacks) SendMLSKeyPackage([]byte) error {
+	c.packages.Add(1)
+	return nil
+}
+
+func (c *blockingRecoveryCallbacks) SendInvalidCommitWelcome(uint16) error {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	return nil
+}
+
+func TestWaitShutdownWaitsForInFlightWatchdog(t *testing.T) {
+	cb := &blockingRecoveryCallbacks{started: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(cb.release) }) }
+	t.Cleanup(release)
+	s := newRecoveryTestSession(t, cb)
+	s.mu.Lock()
+	s.invalidateAndResendKeyPackageLocked()
+	s.mu.Unlock()
+	select {
+	case <-cb.started:
+	case <-time.After(time.Second):
+		t.Fatal("watchdog did not enter its callback")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	err := s.WaitShutdown(ctx)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitShutdown returned before the watchdog exited: %v", err)
+	}
+	before := cb.packages.Load()
+	release()
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.WaitShutdown(ctx); err != nil {
+		t.Fatalf("WaitShutdown after watchdog exit: %v", err)
+	}
+	if got := cb.packages.Load(); got != before {
+		t.Fatalf("watchdog sent a new key package after shutdown: before=%d after=%d", before, got)
+	}
+}
+
+func TestConcurrentCloseAndWaitShutdown(t *testing.T) {
+	s := New("123456789", testCallbacks{})
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := s.WaitShutdown(ctx); err != nil {
+				t.Errorf("WaitShutdown: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
 
 // TestClose_IOCloser makes sure a *Session seen through the godave.Session
 // interface can be torn down with a plain io.Closer assertion — the pattern
@@ -53,8 +129,13 @@ func TestClose_StopsRecoveryWatchdog(t *testing.T) {
 		return invalid >= 1
 	}, "recovery watchdog did not fire before Close")
 
-	invalidBefore, _ := cb.counts()
 	_ = s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.WaitShutdown(ctx); err != nil {
+		t.Fatalf("watchdog did not stop: %v", err)
+	}
+	invalidBefore, _ := cb.counts()
 
 	// Sleep well past the recovery timeout. If Close did not stop the
 	// watchdog, it would re-fire several times.

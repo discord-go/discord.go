@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.5] - 2026-12-02
+
+### Fixed
+
+- Wait for registered recovery and commit watchdogs in `WaitShutdown` and
+  avoid sending a fresh key package after a blocking callback returns to a
+  closed session.
+- Remove a timing race in the watchdog shutdown regression test.
+
+### Changed
+
+- Require `mls-go v0.2.4` for the Windows file-store fixes.
+
 ## [v0.2.4] - 2026-11-27
 
 ### Security

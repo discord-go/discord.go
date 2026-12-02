@@ -107,6 +107,9 @@ type Session struct {
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
 	shutdownOnce   sync.Once
+	shutdownMu     sync.Mutex
+	shutdownClosed bool
+	watchdogs      int
 	shutdownDone   chan struct{}
 }
 
