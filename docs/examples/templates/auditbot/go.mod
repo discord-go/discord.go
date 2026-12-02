@@ -2,10 +2,10 @@ module auditbot
 
 go 1.22.0
 
-require github.com/discord-go/discord.go v0.19.3-fuzz
+require github.com/discord-go/discord.go v0.19.4-fuzz
 
 require (
-	github.com/discord-go/discord.go/dave-go v0.2.4 // indirect
+	github.com/discord-go/discord.go/dave-go v0.2.5 // indirect
 	github.com/discord-go/discord.go/dave-go/godave v0.2.1 // indirect
 	github.com/discord-go/discord.go/dave-go/mls-go v0.2.4 // indirect
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 // indirect

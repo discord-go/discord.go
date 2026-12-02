@@ -1,5 +1,5 @@
-github.com/discord-go/discord.go/dave-go v0.2.4 h1:fwij8clYX6W+WnQnkecyYr7ikNfJMPJ5Vu7aYTUzdPk=
-github.com/discord-go/discord.go/dave-go v0.2.4/go.mod h1:YHk1tHJNmemjElfyN3Ta5d+mcucxY7+PaZclSL+F8VM=
+github.com/discord-go/discord.go/dave-go v0.2.5 h1:XmHiGSU37cYddB1Ue46OUmVpe7PQRgiCvzjQmMkQYMk=
+github.com/discord-go/discord.go/dave-go v0.2.5/go.mod h1:qsensLzoVjoJZ1NbhZHGzMpGTu5qvRmv+BBZIlpidgY=
 github.com/discord-go/discord.go/dave-go/godave v0.2.1 h1:qE2exgjDEgPrfPnIcDdOyumKBvMd3HpsSyM3w0CeY6g=
 github.com/discord-go/discord.go/dave-go/godave v0.2.1/go.mod h1:x0zcDORmOnrvcNSyvPt5AvQ5jDqflqhocnFI+5QtCwE=
 github.com/discord-go/discord.go/dave-go/mls-go v0.2.4 h1:hplvCxFgrJvVjXJg1UGlzKUM9H2EtdKQj1eb0BO5jV8=

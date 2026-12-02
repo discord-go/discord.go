@@ -3,6 +3,21 @@
 All notable changes to discord.go are documented here. The format follows
 Keep a Changelog, and versions use the repository's `vX.Y.Z-<codename>` tags.
 
+## [v0.19.4-fuzz] - 2026-12-02
+
+[v0.19.4-fuzz]: https://github.com/discord-go/discord.go/compare/v0.19.3-fuzz...v0.19.4-fuzz
+
+### Fixed
+
+- Make DAVE `WaitShutdown` wait for recovery and commit watchdogs to finish,
+  and avoid starting another recovery after a session has closed.
+- Correct a timing-sensitive watchdog shutdown test on Windows.
+
+### Compatibility
+
+- Go 1.22 remains the minimum. This release uses `dave-go v0.2.5`,
+  `dave-go/mls-go v0.2.4`, and `dave-go/godave v0.2.1`.
+
 ## [v0.19.3-fuzz] - 2026-12-02
 
 [v0.19.3-fuzz]: https://github.com/discord-go/discord.go/compare/v0.19.2-fuzz...v0.19.3-fuzz
