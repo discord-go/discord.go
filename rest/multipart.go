@@ -3,11 +3,13 @@ package rest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
 	gohttp "net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,27 +20,51 @@ import (
 )
 
 // File represents a file attachment to be uploaded.
+//
+// Files created with FileFromBytes or FileFromPath keep their contents in
+// memory and can be reused across requests and retries. A File constructed
+// manually with only Reader set is one-shot: the request consumes the Reader,
+// so later requests see no data. Construct a fresh File (or use FileFromBytes)
+// for each upload in that case.
 type File struct {
 	Name        string
 	ContentType string
 	Reader      io.Reader
+
+	// data holds the content of Files created by FileFromBytes/FileFromPath so
+	// they remain reusable after Reader has been consumed.
+	data []byte
 }
 
 // FileFromPath loads a local file into an upload that can be reused safely for
-// retries and multipart interaction responses.
+// retries and multipart interaction responses. Files larger than
+// DefaultMaxFileSize are rejected with ErrFileTooLarge instead of being read
+// fully into memory.
 func FileFromPath(path string) (File, error) {
-	content, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return File{}, err
+	}
+	defer f.Close()
+	if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() && info.Size() > DefaultMaxFileSize {
+		return File{}, fmt.Errorf("%w: file %q is %d bytes, maximum is %d bytes", ErrFileTooLarge, path, info.Size(), DefaultMaxFileSize)
+	}
+	content, err := io.ReadAll(io.LimitReader(f, DefaultMaxFileSize+1))
+	if err != nil {
+		return File{}, err
+	}
+	if int64(len(content)) > DefaultMaxFileSize {
+		return File{}, fmt.Errorf("%w: file %q exceeds maximum of %d bytes", ErrFileTooLarge, path, DefaultMaxFileSize)
 	}
 	file := FileFromBytes(filepath.Base(path), content)
 	file.ContentType = mime.TypeByExtension(filepath.Ext(path))
 	return file, nil
 }
 
-// FileFromBytes creates an in-memory upload.
+// FileFromBytes creates an in-memory upload. The returned File can be reused
+// across requests and retries.
 func FileFromBytes(name string, content []byte) File {
-	return File{Name: name, Reader: bytes.NewReader(content)}
+	return File{Name: name, Reader: bytes.NewReader(content), data: content}
 }
 
 // AttachmentMetadata returns the attachment descriptors required in the JSON
@@ -82,6 +108,92 @@ func ValidateFilesSize(fileContents [][]byte, premiumTier int) error {
 	return nil
 }
 
+// MaxFilesPerRequest is the maximum number of files Discord accepts in a
+// single message or multipart request.
+const MaxFilesPerRequest = 10
+
+// DefaultMaxFileSize is the default cap on the size of each uploaded file,
+// enforced while reading the file content. It matches Discord's largest
+// (tier 3) attachment limit; callers that know the guild's premium tier can
+// lower Client.MaxFileSize accordingly.
+const DefaultMaxFileSize int64 = MaxAttachmentSizeTier3
+
+var (
+	// ErrTooManyFiles is returned when a multipart request includes more than
+	// MaxFilesPerRequest files.
+	ErrTooManyFiles = errors.New("rest: too many files in multipart request")
+	// ErrFileTooLarge is returned when a file exceeds the client's per-file
+	// size limit while it is being read.
+	ErrFileTooLarge = errors.New("rest: file exceeds maximum upload size")
+)
+
+func (c *Client) maxFileSize() int64 {
+	if c != nil && c.MaxFileSize > 0 {
+		return c.MaxFileSize
+	}
+	return DefaultMaxFileSize
+}
+
+// readFileContents resolves the content of every file while enforcing the
+// per-request file count and per-file size limits. Files created by
+// FileFromBytes/FileFromPath use their stored content; manually constructed
+// Files are read through Reader with an io.LimitReader so an oversized stream
+// is never buffered in full.
+func (c *Client) readFileContents(files []File) ([][]byte, error) {
+	if len(files) > MaxFilesPerRequest {
+		return nil, fmt.Errorf("%w: %d files, maximum is %d", ErrTooManyFiles, len(files), MaxFilesPerRequest)
+	}
+	limit := c.maxFileSize()
+	contents := make([][]byte, len(files))
+	for i, file := range files {
+		if file.data != nil {
+			if int64(len(file.data)) > limit {
+				return nil, fmt.Errorf("%w: file %q is %d bytes, maximum is %d bytes", ErrFileTooLarge, file.Name, len(file.data), limit)
+			}
+			contents[i] = file.data
+			continue
+		}
+		if file.Reader == nil {
+			contents[i] = []byte{}
+			continue
+		}
+		readLimit := limit + 1
+		if readLimit <= 0 { // overflow when limit is math.MaxInt64
+			readLimit = limit
+		}
+		content, err := io.ReadAll(io.LimitReader(file.Reader, readLimit))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(content)) > limit {
+			return nil, fmt.Errorf("%w: file %q exceeds maximum of %d bytes", ErrFileTooLarge, file.Name, limit)
+		}
+		contents[i] = content
+	}
+	return contents, nil
+}
+
+var formHeaderEscaper = strings.NewReplacer("\\", "\\\\", `"`, `\"`, "\r", "", "\n", "")
+
+// escapeFormParam makes a value safe for a quoted form-data header parameter.
+func escapeFormParam(value string) string {
+	return formHeaderEscaper.Replace(value)
+}
+
+// createFormFilePart adds a file part with an explicit Content-Type. Unlike
+// multipart.Writer.CreateFormFile, which always sends application/octet-stream,
+// it preserves File.ContentType when set.
+func createFormFilePart(w *multipart.Writer, field, filename, contentType string) (io.Writer, error) {
+	contentType = escapeFormParam(strings.TrimSpace(contentType))
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, escapeFormParam(field), escapeFormParam(filename)))
+	header.Set("Content-Type", contentType)
+	return w.CreatePart(header)
+}
+
 // RequestMultipart performs an HTTP request to the Discord API using multipart/form-data.
 // It sends the provided payload JSON as `payload_json` and attaches the provided files.
 func (c *Client) RequestMultipart(ctx context.Context, method, path string, payload any, files []File, v any) error {
@@ -107,13 +219,9 @@ func (c *Client) RequestMultipartFormNamedFile(ctx context.Context, method, path
 }
 
 func (c *Client) requestMultipartForm(ctx context.Context, method, path string, fields map[string]string, fileField string, files []File, v any) error {
-	contents := make([][]byte, len(files))
-	for index, file := range files {
-		content, err := io.ReadAll(file.Reader)
-		if err != nil {
-			return err
-		}
-		contents[index] = content
+	contents, err := c.readFileContents(files)
+	if err != nil {
+		return err
 	}
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -127,7 +235,7 @@ func (c *Client) requestMultipartForm(ctx context.Context, method, path string, 
 		if len(files) > 1 {
 			field = fmt.Sprintf("files[%d]", index)
 		}
-		part, err := writer.CreateFormFile(field, file.Name)
+		part, err := createFormFilePart(writer, field, file.Name, file.ContentType)
 		if err != nil {
 			return err
 		}
@@ -180,15 +288,7 @@ func (c *Client) requestMultipartForm(ctx context.Context, method, path string, 
 			continue
 		}
 		if resp.StatusCode >= 400 {
-			var apiErr APIError
-			if err := json.Unmarshal(responseBody, &apiErr); err == nil {
-				apiErr.HTTPStatus = resp.StatusCode
-				if apiErr.Message == "" && apiErr.Code == 0 {
-					apiErr.Message = strings.TrimSpace(string(responseBody))
-				}
-				return &apiErr
-			}
-			return &APIError{HTTPStatus: resp.StatusCode, Message: string(responseBody)}
+			return responseError(resp.StatusCode, responseBody)
 		}
 		if v != nil && len(responseBody) > 0 {
 			return json.Unmarshal(responseBody, v)
@@ -209,14 +309,11 @@ func (c *Client) requestMultipart(ctx context.Context, method, path string, payl
 		}
 	}
 
-	// Read all files into memory so we can retry if needed
-	fileContents := make([][]byte, len(files))
-	for i, file := range files {
-		content, err := io.ReadAll(file.Reader)
-		if err != nil {
-			return err
-		}
-		fileContents[i] = content
+	// Read all files into memory so we can retry if needed. Reusable Files
+	// supply their stored content; size and count limits are enforced here.
+	fileContents, err := c.readFileContents(files)
+	if err != nil {
+		return err
 	}
 
 	bucket := path
@@ -238,7 +335,7 @@ func (c *Client) requestMultipart(ctx context.Context, method, path string, payl
 		}
 
 		for i, file := range files {
-			part, err := w.CreateFormFile(fmt.Sprintf("files[%d]", i), file.Name)
+			part, err := createFormFilePart(w, fmt.Sprintf("files[%d]", i), file.Name, file.ContentType)
 			if err != nil {
 				return err
 			}
@@ -295,18 +392,7 @@ func (c *Client) requestMultipart(ctx context.Context, method, path string, payl
 		}
 
 		if resp.StatusCode >= 400 {
-			var apiErr APIError
-			if err := json.Unmarshal(respBody, &apiErr); err == nil {
-				apiErr.HTTPStatus = resp.StatusCode
-				if apiErr.Message == "" && apiErr.Code == 0 {
-					apiErr.Message = strings.TrimSpace(string(respBody))
-				}
-				return &apiErr
-			}
-			return &APIError{
-				HTTPStatus: resp.StatusCode,
-				Message:    string(respBody),
-			}
+			return responseError(resp.StatusCode, respBody)
 		}
 
 		if v != nil && len(respBody) > 0 {

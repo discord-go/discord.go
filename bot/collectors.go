@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,23 +24,52 @@ type MessageFilter func(*MessageContext) bool
 // ReactionFilter decides whether a reaction should be collected.
 type ReactionFilter func(*ReactionContext) bool
 
+// deliveryGate serializes deliveries for one collector while preserving the
+// order in which events were published. Each event waits for the previous
+// delivery to the same collector to finish before evaluating its filter.
+type deliveryGate struct {
+	mu   sync.Mutex
+	tail chan struct{}
+}
+
+func newDeliveryGate() *deliveryGate {
+	tail := make(chan struct{})
+	close(tail)
+	return &deliveryGate{tail: tail}
+}
+
+// enqueue reserves the next delivery slot for a collector. wait is closed
+// when the previous delivery has finished; the caller must close done when
+// its own delivery has finished.
+func (g *deliveryGate) enqueue() (wait <-chan struct{}, done chan struct{}) {
+	g.mu.Lock()
+	wait = g.tail
+	done = make(chan struct{})
+	g.tail = done
+	g.mu.Unlock()
+	return wait, done
+}
+
 type interactionCollector struct {
 	filter   InteractionFilter
 	filterMu *sync.Mutex
 	result   chan *InteractionContext
 	multi    bool
+	gate     *deliveryGate
 }
 
 type messageCollector struct {
 	filter   MessageFilter
 	filterMu *sync.Mutex
 	result   chan *MessageContext
+	gate     *deliveryGate
 }
 
 type reactionCollector struct {
 	filter   ReactionFilter
 	filterMu *sync.Mutex
 	result   chan *ReactionContext
+	gate     *deliveryGate
 }
 
 // AwaitInteraction waits for one interaction matching filter or context
@@ -54,7 +84,7 @@ func (b *Bot) AwaitInteraction(ctx context.Context, filter InteractionFilter) (*
 	if b.interactionCollectors == nil {
 		b.interactionCollectors = make(map[uint64]interactionCollector)
 	}
-	b.interactionCollectors[id] = interactionCollector{filter: filter, filterMu: &sync.Mutex{}, result: result}
+	b.interactionCollectors[id] = interactionCollector{filter: filter, filterMu: &sync.Mutex{}, result: result, gate: newDeliveryGate()}
 	b.collectorMu.Unlock()
 	defer func() {
 		b.collectorMu.Lock()
@@ -80,7 +110,7 @@ func (b *Bot) AwaitMessage(ctx context.Context, filter MessageFilter) (*MessageC
 	if b.messageCollectors == nil {
 		b.messageCollectors = make(map[uint64]messageCollector)
 	}
-	b.messageCollectors[id] = messageCollector{filter: filter, filterMu: &sync.Mutex{}, result: result}
+	b.messageCollectors[id] = messageCollector{filter: filter, filterMu: &sync.Mutex{}, result: result, gate: newDeliveryGate()}
 	b.collectorMu.Unlock()
 	defer func() {
 		b.collectorMu.Lock()
@@ -95,112 +125,169 @@ func (b *Bot) AwaitMessage(ctx context.Context, filter MessageFilter) (*MessageC
 	}
 }
 
+// publishInteraction delivers the interaction to matching collectors off the
+// gateway read loop. Filter functions are user code and may block or panic, so
+// they must not run on the read loop.
 func (b *Bot) publishInteraction(interaction *InteractionContext) {
-	b.collectorMu.Lock()
-	type pending struct {
+	type task struct {
 		id        uint64
 		collector interactionCollector
+		wait      <-chan struct{}
+		done      chan struct{}
 	}
-	pendingCollectors := make([]pending, 0, len(b.interactionCollectors))
+	b.collectorMu.Lock()
+	tasks := make([]task, 0, len(b.interactionCollectors))
 	for id, collector := range b.interactionCollectors {
-		pendingCollectors = append(pendingCollectors, pending{id: id, collector: collector})
+		wait, done := collector.gate.enqueue()
+		tasks = append(tasks, task{id: id, collector: collector, wait: wait, done: done})
 	}
 	b.collectorMu.Unlock()
 
-	for _, item := range pendingCollectors {
-		collector := item.collector
-		if collector.filterMu != nil {
-			collector.filterMu.Lock()
-		}
-		b.collectorMu.Lock()
-		_, active := b.interactionCollectors[item.id]
-		b.collectorMu.Unlock()
-		if !active {
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		if collector.filter != nil && !collector.filter(interaction) {
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		b.collectorMu.Lock()
-		current, ok := b.interactionCollectors[item.id]
-		if !ok {
-			b.collectorMu.Unlock()
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		select {
-		case current.result <- interaction:
-			if !current.multi {
-				delete(b.interactionCollectors, item.id)
-			}
-		default:
-		}
-		b.collectorMu.Unlock()
-		if collector.filterMu != nil {
-			collector.filterMu.Unlock()
-		}
+	for _, item := range tasks {
+		item := item
+		go func() {
+			defer close(item.done)
+			<-item.wait
+			b.deliverInteraction(item.id, item.collector, interaction)
+		}()
 	}
 }
 
-func (b *Bot) publishMessage(message *MessageContext) {
+func (b *Bot) deliverInteraction(id uint64, collector interactionCollector, interaction *InteractionContext) {
+	if collector.filterMu != nil {
+		collector.filterMu.Lock()
+	}
 	b.collectorMu.Lock()
-	type pending struct {
-		id        uint64
-		collector messageCollector
-	}
-	pendingCollectors := make([]pending, 0, len(b.messageCollectors))
-	for id, collector := range b.messageCollectors {
-		pendingCollectors = append(pendingCollectors, pending{id: id, collector: collector})
-	}
+	_, active := b.interactionCollectors[id]
 	b.collectorMu.Unlock()
-
-	for _, item := range pendingCollectors {
-		collector := item.collector
-		if collector.filterMu != nil {
-			collector.filterMu.Lock()
-		}
-		b.collectorMu.Lock()
-		_, active := b.messageCollectors[item.id]
-		b.collectorMu.Unlock()
-		if !active {
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		if collector.filter != nil && !collector.filter(message) {
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		b.collectorMu.Lock()
-		current, ok := b.messageCollectors[item.id]
-		if !ok {
-			b.collectorMu.Unlock()
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		select {
-		case current.result <- message:
-			delete(b.messageCollectors, item.id)
-		default:
-		}
-		b.collectorMu.Unlock()
+	if !active {
 		if collector.filterMu != nil {
 			collector.filterMu.Unlock()
 		}
+		return
 	}
+	if !b.matchInteractionFilter(collector, interaction) {
+		return
+	}
+	b.collectorMu.Lock()
+	current, ok := b.interactionCollectors[id]
+	if !ok {
+		b.collectorMu.Unlock()
+		return
+	}
+	select {
+	case current.result <- interaction:
+		if !current.multi {
+			delete(b.interactionCollectors, id)
+		}
+	default:
+	}
+	b.collectorMu.Unlock()
+}
+
+// matchInteractionFilter evaluates a collector filter while filterMu is held
+// and releases filterMu before returning. A panicking filter is reported and
+// treated as a non-match.
+func (b *Bot) matchInteractionFilter(collector interactionCollector, interaction *InteractionContext) (matched bool) {
+	defer func() {
+		if collector.filterMu != nil {
+			collector.filterMu.Unlock()
+		}
+		if value := recover(); value != nil {
+			b.handlerPanics.Add(1)
+			b.reportError(&HandlerPanicError{
+				Event: "INTERACTION_CREATE collector filter",
+				Value: value,
+				Stack: debug.Stack(),
+			})
+			matched = false
+		}
+	}()
+	if collector.filter == nil {
+		return true
+	}
+	return collector.filter(interaction)
+}
+
+// publishMessage delivers the message to matching collectors off the gateway
+// read loop.
+func (b *Bot) publishMessage(message *MessageContext) {
+	type task struct {
+		id        uint64
+		collector messageCollector
+		wait      <-chan struct{}
+		done      chan struct{}
+	}
+	b.collectorMu.Lock()
+	tasks := make([]task, 0, len(b.messageCollectors))
+	for id, collector := range b.messageCollectors {
+		wait, done := collector.gate.enqueue()
+		tasks = append(tasks, task{id: id, collector: collector, wait: wait, done: done})
+	}
+	b.collectorMu.Unlock()
+
+	for _, item := range tasks {
+		item := item
+		go func() {
+			defer close(item.done)
+			<-item.wait
+			b.deliverMessage(item.id, item.collector, message)
+		}()
+	}
+}
+
+func (b *Bot) deliverMessage(id uint64, collector messageCollector, message *MessageContext) {
+	if collector.filterMu != nil {
+		collector.filterMu.Lock()
+	}
+	b.collectorMu.Lock()
+	_, active := b.messageCollectors[id]
+	b.collectorMu.Unlock()
+	if !active {
+		if collector.filterMu != nil {
+			collector.filterMu.Unlock()
+		}
+		return
+	}
+	if !b.matchMessageFilter(collector, message) {
+		return
+	}
+	b.collectorMu.Lock()
+	current, ok := b.messageCollectors[id]
+	if !ok {
+		b.collectorMu.Unlock()
+		return
+	}
+	select {
+	case current.result <- message:
+		delete(b.messageCollectors, id)
+	default:
+	}
+	b.collectorMu.Unlock()
+}
+
+// matchMessageFilter evaluates a message collector filter while filterMu is
+// held and releases filterMu before returning. A panicking filter is reported
+// and treated as a non-match.
+func (b *Bot) matchMessageFilter(collector messageCollector, message *MessageContext) (matched bool) {
+	defer func() {
+		if collector.filterMu != nil {
+			collector.filterMu.Unlock()
+		}
+		if value := recover(); value != nil {
+			b.handlerPanics.Add(1)
+			b.reportError(&HandlerPanicError{
+				Event: "MESSAGE_CREATE collector filter",
+				Value: value,
+				Stack: debug.Stack(),
+			})
+			matched = false
+		}
+	}()
+	if collector.filter == nil {
+		return true
+	}
+	return collector.filter(message)
 }
 
 // AwaitReaction waits for one reaction matching filter or context
@@ -216,7 +303,7 @@ func (b *Bot) AwaitReaction(ctx context.Context, filter ReactionFilter) (*Reacti
 	if b.reactionCollectors == nil {
 		b.reactionCollectors = make(map[uint64]reactionCollector)
 	}
-	b.reactionCollectors[id] = reactionCollector{filter: filter, filterMu: &sync.Mutex{}, result: result}
+	b.reactionCollectors[id] = reactionCollector{filter: filter, filterMu: &sync.Mutex{}, result: result, gate: newDeliveryGate()}
 	b.collectorMu.Unlock()
 	defer func() {
 		b.collectorMu.Lock()
@@ -231,57 +318,85 @@ func (b *Bot) AwaitReaction(ctx context.Context, filter ReactionFilter) (*Reacti
 	}
 }
 
+// publishReaction delivers the reaction to matching collectors off the gateway
+// read loop.
 func (b *Bot) publishReaction(reaction *ReactionContext) {
-	b.collectorMu.Lock()
-	type pending struct {
+	type task struct {
 		id        uint64
 		collector reactionCollector
+		wait      <-chan struct{}
+		done      chan struct{}
 	}
-	pendingCollectors := make([]pending, 0, len(b.reactionCollectors))
+	b.collectorMu.Lock()
+	tasks := make([]task, 0, len(b.reactionCollectors))
 	for id, collector := range b.reactionCollectors {
-		pendingCollectors = append(pendingCollectors, pending{id: id, collector: collector})
+		wait, done := collector.gate.enqueue()
+		tasks = append(tasks, task{id: id, collector: collector, wait: wait, done: done})
 	}
 	b.collectorMu.Unlock()
 
-	for _, item := range pendingCollectors {
-		collector := item.collector
-		if collector.filterMu != nil {
-			collector.filterMu.Lock()
-		}
-		b.collectorMu.Lock()
-		_, active := b.reactionCollectors[item.id]
-		b.collectorMu.Unlock()
-		if !active {
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		if collector.filter != nil && !collector.filter(reaction) {
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		b.collectorMu.Lock()
-		current, ok := b.reactionCollectors[item.id]
-		if !ok {
-			b.collectorMu.Unlock()
-			if collector.filterMu != nil {
-				collector.filterMu.Unlock()
-			}
-			continue
-		}
-		select {
-		case current.result <- reaction:
-			delete(b.reactionCollectors, item.id)
-		default:
-		}
-		b.collectorMu.Unlock()
+	for _, item := range tasks {
+		item := item
+		go func() {
+			defer close(item.done)
+			<-item.wait
+			b.deliverReaction(item.id, item.collector, reaction)
+		}()
+	}
+}
+
+func (b *Bot) deliverReaction(id uint64, collector reactionCollector, reaction *ReactionContext) {
+	if collector.filterMu != nil {
+		collector.filterMu.Lock()
+	}
+	b.collectorMu.Lock()
+	_, active := b.reactionCollectors[id]
+	b.collectorMu.Unlock()
+	if !active {
 		if collector.filterMu != nil {
 			collector.filterMu.Unlock()
 		}
+		return
 	}
+	if !b.matchReactionFilter(collector, reaction) {
+		return
+	}
+	b.collectorMu.Lock()
+	current, ok := b.reactionCollectors[id]
+	if !ok {
+		b.collectorMu.Unlock()
+		return
+	}
+	select {
+	case current.result <- reaction:
+		delete(b.reactionCollectors, id)
+	default:
+	}
+	b.collectorMu.Unlock()
+}
+
+// matchReactionFilter evaluates a reaction collector filter while filterMu is
+// held and releases filterMu before returning. A panicking filter is reported
+// and treated as a non-match.
+func (b *Bot) matchReactionFilter(collector reactionCollector, reaction *ReactionContext) (matched bool) {
+	defer func() {
+		if collector.filterMu != nil {
+			collector.filterMu.Unlock()
+		}
+		if value := recover(); value != nil {
+			b.handlerPanics.Add(1)
+			b.reportError(&HandlerPanicError{
+				Event: "MESSAGE_REACTION_ADD collector filter",
+				Value: value,
+				Stack: debug.Stack(),
+			})
+			matched = false
+		}
+	}()
+	if collector.filter == nil {
+		return true
+	}
+	return collector.filter(reaction)
 }
 
 // CollectInteractions collects multiple interactions matching filter into a
@@ -308,7 +423,7 @@ func (b *Bot) CollectInteractions(ctx context.Context, filter InteractionFilter)
 	if b.interactionCollectors == nil {
 		b.interactionCollectors = make(map[uint64]interactionCollector)
 	}
-	b.interactionCollectors[id] = interactionCollector{filter: filter, filterMu: &sync.Mutex{}, result: result, multi: true}
+	b.interactionCollectors[id] = interactionCollector{filter: filter, filterMu: &sync.Mutex{}, result: result, multi: true, gate: newDeliveryGate()}
 	b.collectorMu.Unlock()
 
 	var stopOnce sync.Once
@@ -345,7 +460,11 @@ func (b *Bot) Every(ctx context.Context, interval time.Duration, job func(contex
 	if runCtx == nil {
 		runCtx = context.Background()
 	}
-	jobCtx, cancel := context.WithCancel(runCtx)
+	// The job stops when the caller's context is cancelled or reaches its
+	// deadline, when the bot's run lifecycle ends, or when the returned stop
+	// function is called.
+	jobCtx, cancel := context.WithCancel(ctx)
+	stopRunWatch := context.AfterFunc(runCtx, cancel)
 	id := b.subscriptions.Add(1)
 	b.jobsMu.Lock()
 	if b.jobs == nil {
@@ -359,6 +478,7 @@ func (b *Bot) Every(ctx context.Context, interval time.Duration, job func(contex
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		defer stopRunWatch()
 		defer func() {
 			b.jobsMu.Lock()
 			delete(b.jobs, id)

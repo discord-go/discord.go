@@ -21,9 +21,16 @@ request body through `Request.GetBody`, and honors context cancellation
 while waiting. `Get` and `Post` create standard requests and delegate to `Do`.
 
 `DefaultRetrier.ShouldRetry` retries transport errors except context canceled
-and deadline exceeded, plus HTTP 408, 425, 429, 500, 502, 503, and 504. Its
-`Backoff(attempt)` is `2^attempt * 10ms`; a positive `Retry-After` header takes
-precedence in `DefaultClient.Do`. A body without `GetBody` cannot be retried.
+and deadline exceeded, plus HTTP 408, 425, 500, 502, 503, and 504. It
+deliberately does not retry HTTP 429: the REST layer owns rate-limit waiting
+and bucket accounting. Its `Backoff(attempt)` is `2^attempt * 10ms`; a positive
+`Retry-After` header takes precedence in `DefaultClient.Do`.
+
+Automatic retries are limited to idempotent request methods by default. A
+request carrying `Idempotency-Key` or `X-Idempotency-Key`, or any request when
+`DefaultClient.RetryNonIdempotent` is true, is also eligible. A body without
+`GetBody` cannot be replayed, so that request is not retried and its first
+response stays open and readable.
 
 ## Quick Start
 
@@ -72,8 +79,8 @@ request bodies containing tokens. `LoggingTransport` is a deprecated alias for
 
 Use `http.NewRequestWithContext` and set `GetBody` automatically by using
 `bytes.NewReader` or `strings.NewReader` for retryable bodies. Keep retryable
-operations idempotent. Let REST's rate limiter handle Discord bucket timing;
-this package's retry policy is transport/status oriented.
+operations idempotent unless the server supports an idempotency key. Let REST's
+rate limiter handle Discord bucket timing; this package does not retry 429s.
 
 ## Best Practices
 
@@ -83,16 +90,18 @@ custom retrier does not retry authentication or validation failures.
 
 ## Common Mistakes
 
-A POST body supplied by a reader without `GetBody` is not safely replayed.
-`Retry-After` is interpreted as seconds. Context cancellation is not retried.
-`Transport` is a pass-through; it does not automatically emit logs.
+A POST body supplied by a reader without `GetBody` is not safely replayed, and
+non-idempotent requests are not retried by default. `Retry-After` is
+interpreted as seconds. Context cancellation is not retried. `Transport` is a
+pass-through; it does not automatically emit logs.
 
 ## API Walkthrough
 
-The public API is `Client`, `DefaultClient`, `NewClient`, `DefaultClient.Do`,
-`Get`, and `Post`; `Retrier`, `DefaultRetrier`, `NewDefaultRetrier`,
-`ShouldRetry`, `Backoff`, and `MaxRetries`; `Transport.RoundTrip`; and
-`Version` (the library version used in the default User-Agent).
+The public API is `Client`, `DefaultClient` (including its
+`RetryNonIdempotent` option), `NewClient`, `DefaultClient.Do`, `Get`, and
+`Post`; `Retrier`, `DefaultRetrier`, `NewDefaultRetrier`, `ShouldRetry`,
+`Backoff`, and `MaxRetries`; `Transport.RoundTrip`; and `Version` (the library
+version used in the default User-Agent).
 `LoggingTransport` is a deprecated alias for `Transport`.
 
 ## Examples

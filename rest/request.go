@@ -74,6 +74,35 @@ func readResponseBody(body io.ReadCloser) ([]byte, error) {
 	return io.ReadAll(body)
 }
 
+// responseError converts a non-success Discord HTTP response into the
+// appropriate typed error. JSON requests and multipart requests share this
+// parser so CAPTCHA challenges, API errors, and non-JSON fallback bodies are
+// reported consistently.
+func responseError(status int, body []byte) error {
+	var captchaErr CaptchaError
+	if err := json.Unmarshal(body, &captchaErr); err == nil && (captchaErr.CaptchaSitekey != "" || captchaErr.CaptchaService != "" || captchaErr.CaptchaKey != nil) {
+		captchaErr.HTTPStatus = status
+		return &captchaErr
+	}
+
+	var apiErr APIError
+	if err := json.Unmarshal(body, &apiErr); err == nil {
+		apiErr.HTTPStatus = status
+		// Some endpoints (for example invite target-user CSV validation)
+		// return a bare object with Discord's standard error envelope keys
+		// absent; keep the body visible instead of reporting an empty
+		// message.
+		if apiErr.Message == "" && apiErr.Code == 0 {
+			apiErr.Message = strings.TrimSpace(string(body))
+		}
+		return &apiErr
+	}
+	return &APIError{
+		HTTPStatus: status,
+		Message:    string(body),
+	}
+}
+
 // recordLimits applies 429 retry information to the shared limiter before
 // retrying, so concurrent requests see the same cooldown.
 func (c *Client) recordLimits(ctx context.Context, method, path string, resp *gohttp.Response, body []byte) (time.Duration, error) {
@@ -232,28 +261,7 @@ func (c *Client) requestWithDecoder(ctx context.Context, method, path string, bo
 		}
 
 		if resp.StatusCode >= 400 {
-			var captchaErr CaptchaError
-			if err := json.Unmarshal(respBody, &captchaErr); err == nil && (captchaErr.CaptchaSitekey != "" || captchaErr.CaptchaService != "" || captchaErr.CaptchaKey != nil) {
-				captchaErr.HTTPStatus = resp.StatusCode
-				return &captchaErr
-			}
-
-			var apiErr APIError
-			if err := json.Unmarshal(respBody, &apiErr); err == nil {
-				apiErr.HTTPStatus = resp.StatusCode
-				// Some endpoints (for example invite target-user CSV
-				// validation) return a bare object with Discord's standard
-				// error envelope keys absent; keep the body visible instead
-				// of reporting an empty message.
-				if apiErr.Message == "" && apiErr.Code == 0 {
-					apiErr.Message = strings.TrimSpace(string(respBody))
-				}
-				return &apiErr
-			}
-			return &APIError{
-				HTTPStatus: resp.StatusCode,
-				Message:    string(respBody),
-			}
+			return responseError(resp.StatusCode, respBody)
 		}
 
 		return decode(respBody)

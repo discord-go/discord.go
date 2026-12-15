@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	AuthorizeURL = "https://discord.com/oauth2/authorize"
-	TokenURL     = "https://discord.com/api/oauth2/token"
-	RevokeURL    = "https://discord.com/api/oauth2/token/revoke"
+	AuthorizeURL  = "https://discord.com/oauth2/authorize"
+	TokenURL      = "https://discord.com/api/oauth2/token"
+	RevokeURL     = "https://discord.com/api/oauth2/token/revoke"
+	PublicKeysURL = "https://discord.com/api/v10/oauth2/keys"
+	UserInfoURL   = "https://discord.com/api/v10/oauth2/userinfo"
 )
 
 type Config struct {
@@ -45,6 +47,33 @@ type AuthorizationInfo struct {
 	Scopes      []string `json:"scopes"`
 	Expires     string   `json:"expires"`
 	Application any      `json:"application"`
+}
+
+// OAuth2Key is a public key published by Discord at GET /oauth2/keys.
+type OAuth2Key struct {
+	Kty string `json:"kty"`
+	Use string `json:"use"`
+	Kid string `json:"kid"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+	Alg string `json:"alg"`
+}
+
+// OAuth2GetKeys is the response from GET /oauth2/keys.
+type OAuth2GetKeys struct {
+	Keys []OAuth2Key `json:"keys"`
+}
+
+// OAuth2GetOpenIDConnectUserInfoResponse is the response from
+// GET /oauth2/userinfo. Only Sub is always present.
+type OAuth2GetOpenIDConnectUserInfoResponse struct {
+	Sub               string  `json:"sub"`
+	Email             *string `json:"email,omitempty"`
+	EmailVerified     bool    `json:"email_verified,omitempty"`
+	PreferredUsername string  `json:"preferred_username,omitempty"`
+	Nickname          *string `json:"nickname,omitempty"`
+	Picture           string  `json:"picture,omitempty"`
+	Locale            string  `json:"locale,omitempty"`
 }
 
 func New(config Config) *Client {
@@ -165,6 +194,47 @@ func (c *Client) CurrentApplication(ctx context.Context, accessToken string) (*a
 func (c *Client) CurrentAuthorization(ctx context.Context, accessToken string) (*AuthorizationInfo, error) {
 	var result AuthorizationInfo
 	err := c.bearerRequest(ctx, accessToken, "GET", "https://discord.com/api/v10/oauth2/@me", nil, &result)
+	if err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// PublicKeys fetches Discord's OAuth2 public keys. This endpoint requires no
+// authentication (a bot token is also accepted); no Authorization header is
+// sent.
+func (c *Client) PublicKeys(ctx context.Context) (*OAuth2GetKeys, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, PublicKeysURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("oauth2: request failed: %s", strings.TrimSpace(string(data)))
+	}
+	var result OAuth2GetKeys
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &result); err != nil {
+			return nil, err
+		}
+	}
+	return &result, nil
+}
+
+// UserInfo fetches the OpenID Connect userinfo for the supplied OAuth2 access
+// token. The token must have been granted the openid scope (and email to
+// receive email/email_verified) and is always sent as a Bearer token.
+func (c *Client) UserInfo(ctx context.Context, accessToken string) (*OAuth2GetOpenIDConnectUserInfoResponse, error) {
+	var result OAuth2GetOpenIDConnectUserInfoResponse
+	err := c.bearerRequest(ctx, accessToken, "GET", UserInfoURL, nil, &result)
 	if err != nil {
 		return nil, err
 	}

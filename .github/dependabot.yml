@@ -1,26 +1,84 @@
 version: 2
 updates:
+  # The repository has one Go module at the root and three nested library
+  # modules. Dependabot does not discover nested Go modules from the root
+  # directory, so each module needs its own entry.
+  # The runnable modules under docs/examples/templates are intentionally not
+  # monitored to avoid noisy updates for example-only dependencies.
+  #
+  # The golang.org/x ignore thresholds below are the first releases whose
+  # go.mod requires a Go version newer than the library's documented Go 1.22
+  # minimum. They were verified against each module's .mod file on
+  # proxy.golang.org. Update or remove a threshold if the minimum Go version
+  # is raised. Version ranges use the Go module syntax with the mandatory "v"
+  # prefix.
   - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    labels:
-      - dependencies
-      - go
+    ignore:
+      # golang.org/x/time v0.11.0 requires go 1.23.0.
+      - dependency-name: golang.org/x/time
+        versions: [">= v0.11.0"]
+      # golang.org/x/crypto v0.34.0 requires go 1.23.0.
+      - dependency-name: golang.org/x/crypto
+        versions: [">= v0.34.0"]
+      # golang.org/x/net v0.36.0 requires go 1.23.0.
+      - dependency-name: golang.org/x/net
+        versions: [">= v0.36.0"]
+      # golang.org/x/sys v0.31.0 requires go 1.23.0.
+      - dependency-name: golang.org/x/sys
+        versions: [">= v0.31.0"]
+  - package-ecosystem: gomod
+    directory: /dave-go
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: golang.org/x/time
+        versions: [">= v0.11.0"]
+      - dependency-name: golang.org/x/crypto
+        versions: [">= v0.34.0"]
+      - dependency-name: golang.org/x/net
+        versions: [">= v0.36.0"]
+      - dependency-name: golang.org/x/sys
+        versions: [">= v0.31.0"]
+  - package-ecosystem: gomod
+    directory: /dave-go/mls-go
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: golang.org/x/time
+        versions: [">= v0.11.0"]
+      - dependency-name: golang.org/x/crypto
+        versions: [">= v0.34.0"]
+      - dependency-name: golang.org/x/net
+        versions: [">= v0.36.0"]
+      - dependency-name: golang.org/x/sys
+        versions: [">= v0.31.0"]
+  - package-ecosystem: gomod
+    directory: /dave-go/godave
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: golang.org/x/time
+        versions: [">= v0.11.0"]
+      - dependency-name: golang.org/x/crypto
+        versions: [">= v0.34.0"]
+      - dependency-name: golang.org/x/net
+        versions: [">= v0.36.0"]
+      - dependency-name: golang.org/x/sys
+        versions: [">= v0.31.0"]
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    labels:
-      - dependencies
-      - npm
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    labels:
-      - dependencies
-      - github-actions

@@ -71,22 +71,10 @@ func (b *Bot) handleRawDispatch(data []byte) {
 			b.reportError(fmt.Errorf("parse READY: %w", err))
 			return
 		}
-		var readyMetadata struct {
-			ResumeGatewayURL string `json:"resume_gateway_url"`
-		}
-		_ = json.Unmarshal(payload.Data, &readyMetadata)
 		b.stateMu.Lock()
 		b.appID = ready.User.ID
 		readyUser := ready.User
 		b.user = &readyUser
-		if b.gwClient != nil && b.gwClient.Session != nil {
-			b.gwClient.Session.SetSessionID(ready.SessionID)
-			resumeURL := readyMetadata.ResumeGatewayURL
-			if resumeURL == "" {
-				resumeURL = b.gatewayURL
-			}
-			b.gwClient.Session.SetResumeURL(resumeURL)
-		}
 		b.stateMu.Unlock()
 		b.markReady()
 		go b.reapplyPresence()

@@ -29,11 +29,14 @@ func TestDefaultRetrier_ShouldRetry(t *testing.T) {
 		{http.StatusBadRequest, false},
 		{http.StatusNotFound, false},
 		{http.StatusRequestTimeout, true},
-		{http.StatusTooManyRequests, true},
+		// 429 is handled by the REST layer, which owns rate-limit accounting,
+		// so the HTTP retry layer must pass it through.
+		{http.StatusTooManyRequests, false},
 		{http.StatusInternalServerError, true},
 		{http.StatusBadGateway, true},
 		{http.StatusServiceUnavailable, true},
 		{http.StatusGatewayTimeout, true},
+		{http.StatusTooEarly, true},
 	}
 
 	for _, tt := range tests {

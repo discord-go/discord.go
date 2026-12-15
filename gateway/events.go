@@ -41,11 +41,15 @@ func (c *Client) readLoop(ctx context.Context) error {
 		default:
 		}
 
-		data, err := c.Conn.Read()
+		conn := c.getConn()
+		if conn == nil {
+			return errors.New("gateway: connection is nil")
+		}
+		data, err := conn.Read()
 		if err != nil {
 			if code, ok := extractCloseCode(err); ok {
 				switch code {
-				case CloseCodeInvalidSeq, CloseCodeInvalidShard, CloseCodeShardingRequired, CloseCodeInvalidAPIVersion, CloseCodeInvalidIntents:
+				case CloseCodeInvalidSeq, CloseCodeSessionTimedOut, CloseCodeInvalidShard, CloseCodeShardingRequired, CloseCodeInvalidAPIVersion, CloseCodeInvalidIntents:
 					// Reconnect with a full re-identify
 					return ErrInvalidSession
 				case CloseCodeAuthenticationFailed, CloseCodeDisallowedIntents:
@@ -83,10 +87,22 @@ func (c *Client) readLoop(ctx context.Context) error {
 		switch payload.Op {
 		case OpcodeDispatch:
 			// Update sequence number if present.
-			if payload.Sequence != nil && c.Session != nil {
-				c.Session.UpdateSequence(*payload.Sequence)
+			if payload.Sequence != nil {
+				session := c.ensureSession()
+				session.UpdateSequence(*payload.Sequence)
 				if c.Heartbeater != nil {
 					c.Heartbeater.UpdateSequence(*payload.Sequence)
+				}
+			}
+
+			// READY establishes the session used for RESUME. RESUMED confirms
+			// that an existing session was resumed successfully.
+			if payload.Type != nil {
+				switch *payload.Type {
+				case "READY":
+					c.applyReadySession(payload.Data)
+				case "RESUMED":
+					c.sessionEstablished.Store(true)
 				}
 			}
 
@@ -142,6 +158,33 @@ func (c *Client) readLoop(ctx context.Context) error {
 									}
 								}
 							} else {
+								// The guild is gone, so drop the member, channel,
+								// thread and role cache entries derived from it.
+								if cached, found := gc.GetGuild(data.ID); found {
+									if guild, ok := cached.(*guilds.Guild); ok {
+										if mc, ok := c.Cache.(cache.MemberCache); ok {
+											for i := range guild.Members {
+												member := guild.Members[i]
+												if member.User != nil && member.User.ID != 0 {
+													mc.DeleteMember(data.ID, member.User.ID.String())
+												}
+											}
+										}
+										if cc, ok := c.Cache.(cache.ChannelCache); ok {
+											for i := range guild.GuildChannels {
+												cc.DeleteChannel(guild.GuildChannels[i].ID.String())
+											}
+											for i := range guild.Threads {
+												cc.DeleteChannel(guild.Threads[i].ID.String())
+											}
+										}
+										if rc, ok := c.Cache.(cache.RoleCache); ok {
+											for i := range guild.Roles {
+												rc.DeleteRole(guild.Roles[i].ID.String())
+											}
+										}
+									}
+								}
 								gc.DeleteGuild(data.ID)
 							}
 						}
@@ -236,6 +279,19 @@ func (c *Client) readLoop(ctx context.Context) error {
 					if err := json.Unmarshal(payload.Data, &data); err == nil && data.ID != "" {
 						if mc, ok := c.Cache.(cache.MessageCache); ok {
 							mc.DeleteMessage(data.ID)
+						}
+					}
+				case "MESSAGE_DELETE_BULK":
+					var data struct {
+						IDs []string `json:"ids"`
+					}
+					if err := json.Unmarshal(payload.Data, &data); err == nil {
+						if mc, ok := c.Cache.(cache.MessageCache); ok {
+							for _, id := range data.IDs {
+								if id != "" {
+									mc.DeleteMessage(id)
+								}
+							}
 						}
 					}
 				case "GUILD_MEMBER_ADD":
@@ -397,6 +453,15 @@ func (c *Client) readLoop(ctx context.Context) error {
 
 		case OpcodeInvalidSession:
 			c.Dispatcher.Dispatch(data)
+			var resumable bool
+			if len(payload.Data) > 0 {
+				if err := json.Unmarshal(payload.Data, &resumable); err != nil {
+					resumable = false
+				}
+			}
+			if resumable {
+				return ErrInvalidSessionResumable
+			}
 			return ErrInvalidSession
 
 		case OpcodeHello:
@@ -404,10 +469,14 @@ func (c *Client) readLoop(ctx context.Context) error {
 			if err := json.Unmarshal(payload.Data, &hello); err != nil {
 				return fmt.Errorf("gateway: decode hello: %w", err)
 			} else {
+				conn := c.getConn()
+				if conn == nil {
+					return errors.New("gateway: connection is nil")
+				}
 				if c.Heartbeater != nil {
 					c.Heartbeater.Stop()
 				}
-				c.Heartbeater = NewHeartbeater(c.Conn, time.Duration(hello.HeartbeatInterval)*time.Millisecond)
+				c.Heartbeater = NewHeartbeater(conn, time.Duration(hello.HeartbeatInterval)*time.Millisecond)
 
 				go func(hb *Heartbeater, conn Connection) {
 					err := hb.Run(ctx)
@@ -415,10 +484,10 @@ func (c *Client) readLoop(ctx context.Context) error {
 						// Forcefully close the connection to trigger a reconnect
 						_ = conn.Close()
 					}
-				}(c.Heartbeater, c.Conn)
+				}(c.Heartbeater, conn)
 
 				// Automatically Identify or Resume after receiving HELLO
-				if c.Session != nil && c.Session.CanResume() {
+				if session := c.getSession(); session != nil && session.CanResume() {
 					if err := c.sendResume(); err != nil {
 						return err
 					}
@@ -476,11 +545,12 @@ func (c *Client) sendIdentify() error {
 
 // sendResume sends a Resume (op 6) payload to the gateway.
 func (c *Client) sendResume() error {
-	if c.Session == nil {
+	session := c.getSession()
+	if session == nil {
 		return ErrInvalidSession
 	}
 
-	resume := c.Session.ToResume(c.token)
+	resume := session.ToResume(c.token)
 
 	data, err := json.Marshal(resume)
 	if err != nil {
@@ -493,6 +563,33 @@ func (c *Client) sendResume() error {
 	}
 
 	return c.Send(context.Background(), payload)
+}
+
+// applyReadySession records the session state needed to resume after a
+// reconnect. Discord's resume_gateway_url is optional in older gateway
+// versions, so an empty value falls back to the current connection URL or the
+// configured gateway URL.
+func (c *Client) applyReadySession(data json.RawMessage) {
+	var ready struct {
+		SessionID        string `json:"session_id"`
+		ResumeGatewayURL string `json:"resume_gateway_url"`
+	}
+	if err := json.Unmarshal(data, &ready); err != nil {
+		return
+	}
+
+	session := c.ensureSession()
+	session.SetSessionID(ready.SessionID)
+	baseURL := c.currentURL
+	if baseURL == "" {
+		baseURL = c.GatewayURL
+	}
+	resumeURL := ready.ResumeGatewayURL
+	if resumeURL == "" {
+		resumeURL = baseURL
+	}
+	session.SetResumeURL(normalizeResumeURL(resumeURL, baseURL, c.Compressed))
+	c.sessionEstablished.Store(true)
 }
 
 // extractCloseCode attempts to extract a websocket close code from an error.

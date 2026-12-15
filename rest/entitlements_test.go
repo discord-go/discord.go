@@ -100,6 +100,71 @@ func TestGetEntitlement(t *testing.T) {
 	}
 }
 
+func TestGetCurrentUserApplicationEntitlements(t *testing.T) {
+	var methods, paths, queries, auths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Method)
+		paths = append(paths, r.URL.Path)
+		queries = append(queries, r.URL.RawQuery)
+		auths = append(auths, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`[{"id":"456","sku_id":"789","application_id":"123","user_id":"42","type":8,"deleted":false,"starts_at":"2026-01-01T00:00:00Z","ends_at":null}]`))
+	}))
+	defer server.Close()
+
+	c := New("", nil, server.Client())
+	c.BaseURL = server.URL
+	c.SetBearerToken("user-token")
+
+	entitlements, err := c.GetCurrentUserApplicationEntitlements(context.Background(), snowflake.ID(123), CurrentUserApplicationEntitlementsParams{
+		SKUIds:          []snowflake.ID{456, 789},
+		ExcludeConsumed: true,
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if len(entitlements) != 1 {
+		t.Fatalf("Expected 1 entitlement, got %v", entitlements)
+	}
+	entitlement := entitlements[0]
+	if entitlement.ID != 456 || entitlement.SKUID != 789 || entitlement.ApplicationID != 123 || entitlement.UserID != 42 || entitlement.Type != 8 {
+		t.Errorf("Unexpected entitlement: %+v", entitlement)
+	}
+	if entitlement.StartsAt == nil || *entitlement.StartsAt != "2026-01-01T00:00:00Z" {
+		t.Errorf("StartsAt = %v", entitlement.StartsAt)
+	}
+	if entitlement.EndsAt != nil {
+		t.Errorf("EndsAt = %v, want nil", entitlement.EndsAt)
+	}
+
+	if _, err := c.GetCurrentUserApplicationEntitlements(context.Background(), snowflake.ID(123), CurrentUserApplicationEntitlementsParams{}); err != nil {
+		t.Fatalf("Unexpected error for empty params: %v", err)
+	}
+
+	const wantPath = "/users/@me/applications/123/entitlements"
+	if len(methods) != 2 {
+		t.Fatalf("Requests = %d, want 2", len(methods))
+	}
+	for i := range methods {
+		if methods[i] != http.MethodGet {
+			t.Errorf("request %d method = %s, want GET", i, methods[i])
+		}
+		if paths[i] != wantPath {
+			t.Errorf("request %d path = %q, want %q", i, paths[i], wantPath)
+		}
+		if auths[i] != "Bearer user-token" {
+			t.Errorf("request %d Authorization = %q, want Bearer user-token", i, auths[i])
+		}
+	}
+	const wantQuery = "exclude_consumed=true&sku_ids=456%2C789"
+	if queries[0] != wantQuery {
+		t.Errorf("query = %q, want %q", queries[0], wantQuery)
+	}
+	if queries[1] != "" {
+		t.Errorf("query with empty params = %q, want empty", queries[1])
+	}
+}
+
 func TestCreateTestEntitlement(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/applications/123/entitlements" {

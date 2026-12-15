@@ -52,14 +52,25 @@ func (km *KeyedMutex) Unlock(key string) {
 		km.mu.Unlock()
 		panic("sync: unlock of unlocked KeyedMutex key: " + key)
 	}
+	// Release the per-key mutex before dropping km.mu. A concurrent Lock
+	// blocks on km.mu until this entry has been unlocked and removed (or
+	// handed off), so it can never install a fresh entry for the same key and
+	// enter while this entry is still held.
+	entry.mu.Unlock()
 	entry.waiters--
 	if entry.waiters == 0 {
 		delete(km.locks, key)
 	}
+	if testUnlockHook != nil {
+		testUnlockHook()
+	}
 	km.mu.Unlock()
-
-	entry.mu.Unlock()
 }
+
+// testUnlockHook is called by Unlock after the per-key mutex has been released
+// and before km.mu is released. It lets tests assert that ordering
+// deterministically; it is nil outside of tests.
+var testUnlockHook func()
 
 // Len returns the number of keys that currently have active locks.
 // This is primarily useful for testing and diagnostics.

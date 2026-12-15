@@ -2,7 +2,10 @@
 
 The scheduled **API coverage inventory** workflow downloads Discord's standard
 OpenAPI file and compares its REST method/path pairs with requests detected in
-this repository's `rest` package. Run the same report locally with:
+this repository's `rest` and `oauth2` packages. The `oauth2` scanner converts
+full Discord API URLs and package-level URL constants into API-relative paths;
+non-API URLs such as the OAuth2 authorization page are not treated as REST
+operations. Run the same report locally with:
 
 ```sh
 go run ./scripts/api_coverage
@@ -22,21 +25,18 @@ find review candidates, not a completeness guarantee.
 
 ## Current inventory
 
-The inventory currently identifies **208 exact matches out of 250** operations
-in Discord's preview specification, and 211 statically detected REST operations.
+The inventory currently identifies **227 exact matches out of 250** operations
+in Discord's preview specification, and 232 statically detected REST operations.
 These are scanner matches, not a percentage of implemented functionality.
 The review backlog below explains known detection limitations and candidate
 endpoints. Run the inventory for the latest results.
 
 ## Review backlog
 
-The remaining 42 unmatched operations fall into these categories.
+The remaining 23 unmatched operations fall into these categories.
 
 ### Detection limitations
 
-- **OAuth2 routes:** `GET /oauth2/@me`, `GET /oauth2/applications/@me`,
-  `GET /oauth2/keys`, and `GET /oauth2/userinfo` live in the `oauth2` package,
-  which the scanner does not walk. They are not missing from the library.
 - **Pin path alias:** the REST helpers use
   `/channels/{}/messages/pins` and `/channels/{}/messages/pins/{}`, while the
   preview specification lists `/channels/{}/pins` and `/channels/{}/pins/{}`.
@@ -48,15 +48,11 @@ The remaining 42 unmatched operations fall into these categories.
 
 ### Genuine missing endpoints
 
-These have no matching helper in `rest` after reviewing the source. They are
-candidates for implementation, not confirmed regressions:
-
-- scheduled-event exceptions and user counts;
-- guild join requests (`GET /guilds/{}/requests`, `PATCH .../requests/{}`);
-- new-member welcome (`GET /guilds/{}/new-member-welcome`);
-- thread search (`GET /channels/{}/threads/search`);
-- application lookup by ID and attachment upload;
-- group-DM recipient add/remove.
+None at the last inventory run against the preview specification; all
+general-bot endpoints previously tracked here (scheduled-event exceptions, user
+counts, and exception users; guild join requests; new-member welcome; thread
+search; application lookup, update, and attachment upload; group-DM recipient
+add/remove; and current-user application entitlements) have helpers in `rest`.
 
 ### Out of scope
 
@@ -68,7 +64,7 @@ candidates for implementation, not confirmed regressions:
 
 Exact-name schema comparison misses renamed and shared types. Compare selected
 fields and nullability manually before asserting parity. The current report
-matches 6 of 542 schemas by exact name; that number is not a model-coverage
+matches 11 of 542 schemas by exact name; that number is not a model-coverage
 metric.
 
 ## Regression checks
@@ -80,6 +76,11 @@ inventory honest:
   `rest` package and asserts representative routes, including the poll-answer
   route, invite deletion, webhook token access, interaction callbacks, widget
   settings, incident actions, and computed permission lookups.
+- `TestOAuth2OperationsFindsRepresentativeRoutes` runs the scanner over the real
+  `oauth2` package and asserts the authorization-info, application,
+  authorization-token, and token-revocation routes.
+- `TestOAuth2OperationsFindsURLConstantsAndAbsoluteURLs` covers URL constants
+  and full API URLs, and checks that non-API authorization URLs are ignored.
 - `TestRestOperationsFindsLocalItoaRoute` covers `rest.itoa`.
 - `TestRestOperationsFindsStringParameterRoute` covers raw string parameters.
 - `TestRestOperationsFindsNoAuthRoute` covers `RequestNoAuth`.

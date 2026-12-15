@@ -87,6 +87,33 @@ type CreateTestEntitlementParams struct {
 	OwnerType int          `json:"owner_type"`
 }
 
+// CurrentUserApplicationEntitlementsParams controls the current user's
+// entitlements query. SKUIds is sent as a comma-separated list; Discord accepts
+// at most 100 IDs. When ExcludeConsumed is set, consumed entitlements are
+// excluded.
+type CurrentUserApplicationEntitlementsParams struct {
+	SKUIds          []snowflake.ID
+	ExcludeConsumed bool
+}
+
+func (p CurrentUserApplicationEntitlementsParams) query() string {
+	values := url.Values{}
+	if len(p.SKUIds) > 0 {
+		ids := make([]string, len(p.SKUIds))
+		for i, id := range p.SKUIds {
+			ids[i] = id.String()
+		}
+		values.Set("sku_ids", strings.Join(ids, ","))
+	}
+	if p.ExcludeConsumed {
+		values.Set("exclude_consumed", "true")
+	}
+	if encoded := values.Encode(); encoded != "" {
+		return "?" + encoded
+	}
+	return ""
+}
+
 func (c *Client) ListSKUs(ctx context.Context, applicationID snowflake.ID) ([]SKU, error) {
 	var skus []SKU
 	err := c.Request(ctx, "GET", "/applications/"+applicationID.String()+"/skus", nil, &skus)
@@ -100,6 +127,16 @@ func (c *Client) ListEntitlements(ctx context.Context, applicationID snowflake.I
 func (c *Client) ListEntitlementsWithParams(ctx context.Context, applicationID snowflake.ID, params ListEntitlementsParams) ([]Entitlement, error) {
 	var entitlements []Entitlement
 	err := c.Request(ctx, "GET", "/applications/"+applicationID.String()+"/entitlements"+params.query(), nil, &entitlements)
+	return entitlements, err
+}
+
+// GetCurrentUserApplicationEntitlements returns the current user's entitlements
+// for an application. It uses OAuth2 user-token authentication; configure the
+// client with SetBearerToken. The method does not change how the Authorization
+// header is selected.
+func (c *Client) GetCurrentUserApplicationEntitlements(ctx context.Context, applicationID snowflake.ID, params CurrentUserApplicationEntitlementsParams) ([]Entitlement, error) {
+	var entitlements []Entitlement
+	err := c.Request(ctx, "GET", "/users/@me/applications/"+applicationID.String()+"/entitlements"+params.query(), nil, &entitlements)
 	return entitlements, err
 }
 

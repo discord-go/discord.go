@@ -218,3 +218,37 @@ func TestKeyedMutex_Len(t *testing.T) {
 		t.Errorf("Len() = %d after unlocking all, want 0", km.Len())
 	}
 }
+
+// TestKeyedMutex_UnlockReleasesEntryBeforeMapMutex verifies the unlock
+// ordering that prevents a concurrent Lock from installing a new entry for the
+// same key while the previous entry is still held. The hook runs while Unlock
+// still owns km.mu, so the per-key mutex must already be free at that point.
+func TestKeyedMutex_UnlockReleasesEntryBeforeMapMutex(t *testing.T) {
+	var km KeyedMutex
+	km.Lock("k")
+
+	km.mu.Lock()
+	entry := km.locks["k"]
+	km.mu.Unlock()
+	if entry == nil {
+		t.Fatal("missing lock entry")
+	}
+
+	releasedWhileMapLocked := false
+	testUnlockHook = func() {
+		if entry.mu.TryLock() {
+			releasedWhileMapLocked = true
+			entry.mu.Unlock()
+		}
+	}
+	defer func() { testUnlockHook = nil }()
+
+	km.Unlock("k")
+
+	if !releasedWhileMapLocked {
+		t.Fatal("per-key mutex was still held while km.mu was held during Unlock")
+	}
+	if km.Len() != 0 {
+		t.Errorf("Len() = %d after unlock, want 0", km.Len())
+	}
+}

@@ -1,11 +1,17 @@
 package session
 
 import (
+	"errors"
 	"strings"
 	"time"
 )
 
 const retryBackoffFactor = 2.0
+
+// errRetrySuperseded is returned by retrySendWithGuard when the session state
+// that produced the send is no longer current after a backoff wait (for
+// example, a new transition or select_protocol_ack replaced it).
+var errRetrySuperseded = errors.New("session: retry superseded by state change")
 
 var (
 	// retryDelay is the initial delay between attempts. Doubles per
@@ -34,9 +40,21 @@ func isShardNotReady(err error) bool {
 // Closer.Close) the retry exits early with the context error so
 // shutdown doesn't have to wait for the full backoff to finish.
 //
-// s.mu must be held by the caller; it remains held throughout (including
-// during sleeps) so callers don't need to re-validate state after each attempt.
+// s.mu must be held by the caller on entry. retrySend keeps it held while fn
+// runs, but releases it while waiting between attempts so media encryption and
+// decryption (which take s.mu) are not stalled for the whole backoff window.
+// It is always re-acquired before returning, and before each subsequent
+// attempt. Because the lock is dropped while waiting, callers must not assume
+// session state is unchanged across a retry; use retrySendWithGuard to abort
+// when the state that produced fn is no longer current.
 func (s *Session) retrySend(fn func() error) error {
+	return s.retrySendWithGuard(fn, nil)
+}
+
+// retrySendWithGuard is retrySend with an optional guard evaluated under s.mu
+// after every backoff wait, immediately before the next attempt. If guard
+// returns false, retrySend stops waiting and returns errRetrySuperseded.
+func (s *Session) retrySendWithGuard(fn func() error, guard func() bool) error {
 	delay := retryDelay
 
 	// retryStart is set the first time we decide to retry (i.e. the first
@@ -72,14 +90,28 @@ func (s *Session) retrySend(fn func() error) error {
 			"max_attempts", retryMaxAttempts,
 			"delay_ms", delay.Milliseconds())
 
+		// Release s.mu while sleeping so Encrypt/Decrypt can proceed during a
+		// "shard is not ready" window instead of stalling for the full backoff.
+		// The lock is re-acquired on every exit path before returning.
+		s.mu.Unlock()
+
 		// Interruptible sleep: bail out if the session is closed.
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:
 		case <-s.shutdownCtx.Done():
 			timer.Stop()
+			s.mu.Lock()
 
 			return s.shutdownCtx.Err()
+		}
+
+		s.mu.Lock()
+		if s.shutdownCtx.Err() != nil {
+			return s.shutdownCtx.Err()
+		}
+		if guard != nil && !guard() {
+			return errRetrySuperseded
 		}
 
 		// Exponential backoff with cap.

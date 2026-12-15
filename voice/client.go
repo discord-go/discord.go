@@ -25,6 +25,10 @@ const MsgTypeText = 1
 // MsgTypeBinary is a binary websocket message.
 const MsgTypeBinary = 2
 
+// loopJoinTimeout bounds how long teardown waits for a background loop whose
+// Connection/transport failed to unblock on Close.
+const loopJoinTimeout = time.Second
+
 // Connection defines the interface for a voice websocket connection.
 type Connection interface {
 	Read() ([]byte, error)
@@ -135,6 +139,20 @@ type Client struct {
 
 	cancelHB context.CancelFunc
 
+	// Lifecycle tracking. readerDone/audioDone/hbDone belong to the current
+	// connection generation and are closed when their loop exits; handshakeDone
+	// is closed when the current Connect/Reconnect handshake returns; and
+	// teardownDone is closed when the in-progress teardown finishes.
+	readerDone    chan struct{}
+	audioDone     chan struct{}
+	hbDone        chan struct{}
+	handshakeDone chan struct{}
+	teardownDone  chan struct{}
+
+	// audioMu serializes SendOpus with closing the DAVE session so a frame in
+	// flight never races the session's Close.
+	audioMu sync.Mutex
+
 	unackedHeartbeats int
 	SSRCUsers         map[uint32]string
 	OnAudioPacket     func(userID string, sequence uint16, timestamp uint32, audio []byte)
@@ -157,25 +175,58 @@ func NewClient(conn Connection, guildID, channelID, userID snowflake.ID) *Client
 // has no deadline, the handshake is limited to 30 seconds. Callers may set
 // their own deadline to choose a different limit.
 func (c *Client) Connect(ctx context.Context) error {
+	return c.connect(ctx, false)
+}
+
+// connect performs the handshake. When reconnect is true the client must have
+// been placed in StateReconnecting by Reconnect and the preserved DAVE session
+// is reused instead of creating a new one.
+func (c *Client) connect(ctx context.Context, reconnect bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancelHandshake := voiceHandshakeContext(ctx)
 	defer cancelHandshake()
 	c.mu.Lock()
-	if c.State != StateIdle {
+	if reconnect {
+		if c.State != StateReconnecting {
+			c.mu.Unlock()
+			return errors.New("voice: client is not reconnecting")
+		}
+	} else if c.State != StateIdle {
 		c.mu.Unlock()
 		return errors.New("voice: client is not idle")
 	}
 	c.State = StateConnecting
+	handshakeDone := make(chan struct{})
+	c.handshakeDone = handshakeDone
+	var dave godave.Session
+	if reconnect {
+		dave = c.DaveSession
+	}
+	conn := c.Conn
+	sessionID := c.SessionID
+	token := c.Token
 	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		if c.handshakeDone == handshakeDone {
+			c.handshakeDone = nil
+		}
+		c.mu.Unlock()
+		close(handshakeDone)
+	}()
+	// fail tears down this handshake generation. handshakeDone identifies this
+	// goroutine as the owner so the deferred close above lets teardown finish
+	// without waiting on itself.
+	fail := func(err error) error {
+		return c.failConnection(err, handshakeDone)
+	}
 
 	select {
 	case <-ctx.Done():
-		c.mu.Lock()
-		c.State = StateIdle
-		c.mu.Unlock()
-		return ctx.Err()
+		return fail(ctx.Err())
 	default:
 	}
 
@@ -191,7 +242,11 @@ func (c *Client) Connect(ctx context.Context) error {
 		defer close(cancelWatchDone)
 		select {
 		case <-ctx.Done():
-			_ = c.Conn.Close()
+			c.writeMu.Lock()
+			if conn != nil {
+				_ = conn.Close()
+			}
+			c.writeMu.Unlock()
 		case <-stopCancelWatch:
 		}
 	}()
@@ -200,41 +255,74 @@ func (c *Client) Connect(ctx context.Context) error {
 	p, err := c.readPayload()
 	if err != nil {
 		if ctx.Err() != nil {
-			return c.failConnect(ctx.Err())
+			return fail(ctx.Err())
 		}
-		return c.failConnect(err)
+		return fail(err)
 	}
 	if p.Op != Hello {
-		return c.failConnect(fmt.Errorf("expected op 8 Hello, got %d", p.Op))
+		return fail(fmt.Errorf("expected op 8 Hello, got %d", p.Op))
 	}
 	var hello HelloData
 	if err := json.Unmarshal(p.Data, &hello); err != nil {
-		return c.failConnect(err)
+		return fail(err)
 	}
 	log.Printf("VOICE: Received Hello (heartbeat_interval=%.0fms)", hello.HeartbeatInterval)
 
-	// Initialize DAVE Session
-	c.DaveSession = session.CreateFunc()(slog.Default(), godave.UserID(c.UserID.String()), c)
-	c.DaveSession.SetChannelID(godave.ChannelID(c.ChannelID))
+	// Initialize (or reuse, for Reconnect) the DAVE session. The handshake
+	// keeps a local reference so a concurrent teardown can nil c.DaveSession
+	// without this goroutine racing it; teardown waits for handshakeDone before
+	// closing the session.
+	if !reconnect || dave == nil {
+		created := session.CreateFunc()(slog.Default(), godave.UserID(c.UserID.String()), c)
+		created.SetChannelID(godave.ChannelID(c.ChannelID))
+		c.mu.Lock()
+		if c.State != StateConnecting || c.handshakeDone != handshakeDone {
+			c.mu.Unlock()
+			_ = created.Close()
+			return c.failConnection(errors.New("voice: connect canceled"), handshakeDone)
+		}
+		old := c.DaveSession
+		c.DaveSession = created
+		c.mu.Unlock()
+		if old != nil && old != created {
+			_ = old.Close()
+		}
+		dave = created
+	} else {
+		c.mu.Lock()
+		if c.State != StateConnecting || c.handshakeDone != handshakeDone {
+			c.mu.Unlock()
+			return c.failConnection(errors.New("voice: connect canceled"), handshakeDone)
+		}
+		c.mu.Unlock()
+	}
 
 	// Start Heartbeat
 	ctxHB, cancelHB := context.WithCancel(context.Background())
+	hbDone := make(chan struct{})
 	c.mu.Lock()
+	if c.State != StateConnecting || c.handshakeDone != handshakeDone {
+		c.mu.Unlock()
+		cancelHB()
+		return c.failConnection(errors.New("voice: connect canceled"), handshakeDone)
+	}
 	c.cancelHB = cancelHB
+	c.hbDone = hbDone
+	c.unackedHeartbeats = 0
 	c.mu.Unlock()
-	go c.heartbeatLoop(ctxHB, time.Duration(hello.HeartbeatInterval)*time.Millisecond)
+	go c.heartbeatLoopTracked(ctxHB, time.Duration(hello.HeartbeatInterval)*time.Millisecond, hbDone)
 
 	// Send Identify with DAVE support
 	identify := IdentifyData{
 		ServerID:               c.GuildID,
 		UserID:                 c.UserID,
-		SessionID:              c.SessionID,
-		Token:                  c.Token,
+		SessionID:              sessionID,
+		Token:                  token,
 		MaxDaveProtocolVersion: 1,
 	}
 	log.Printf("VOICE: Sending Identify (server=%d, user=%d, max_dave=1)", c.GuildID, c.UserID)
 	if err := c.sendPayload(Identify, identify); err != nil {
-		return c.failConnect(err)
+		return fail(err)
 	}
 
 	// Read messages in a loop - we may get Ready, SessionDescription,
@@ -251,32 +339,32 @@ func (c *Client) Connect(ctx context.Context) error {
 		p, err = c.readPayload()
 		if err != nil {
 			if ctx.Err() != nil {
-				return c.failConnect(ctx.Err())
+				return fail(ctx.Err())
 			}
-			return c.failConnect(err)
+			return fail(err)
 		}
 
 		switch p.Op {
 		case Ready:
 			if err := json.Unmarshal(p.Data, &ready); err != nil {
-				return c.failConnect(err)
+				return fail(err)
 			}
 			c.mu.Lock()
 			c.SSRC = ready.SSRC
-			if c.DaveSession != nil {
-				c.DaveSession.AssignSsrcToCodec(c.SSRC, godave.CodecOpus)
+			if dave != nil {
+				dave.AssignSsrcToCodec(c.SSRC, godave.CodecOpus)
 			}
 			c.mu.Unlock()
 			gotReady = true
-			if len(ready.Modes) > 0 && !containsVoiceMode(ready.Modes, "aead_aes256_gcm_rtpsize") && c.Token != "test-bypass" {
-				return c.failConnect(errors.New("voice: server does not advertise a supported encryption mode"))
+			if len(ready.Modes) > 0 && !containsVoiceMode(ready.Modes, "aead_aes256_gcm_rtpsize") && token != "test-bypass" {
+				return fail(errors.New("voice: server does not advertise a supported encryption mode"))
 			}
 			log.Printf("VOICE: Received Ready (ssrc=%d, ip=%s, port=%d)", ready.SSRC, ready.IP, ready.Port)
 
 		case SessionDescription:
 			var sessionDesc SessionDescriptionData
 			if err := json.Unmarshal(p.Data, &sessionDesc); err != nil {
-				return c.failConnect(err)
+				return fail(err)
 			}
 			c.mu.Lock()
 			if len(sessionDesc.SecretKey) == 32 {
@@ -286,16 +374,16 @@ func (c *Client) Connect(ctx context.Context) error {
 						c.aead = gcm
 					}
 				}
-			} else if c.Token != "test-bypass" {
+			} else if token != "test-bypass" {
 				c.mu.Unlock()
-				return c.failConnect(errors.New("voice: invalid session encryption key"))
+				return fail(errors.New("voice: invalid session encryption key"))
 			}
 			c.mu.Unlock()
 			gotSession = true
 			daveVersion = sessionDesc.DaveProtocolVersion
 			log.Printf("VOICE: Received SessionDescription (mode=%s, dave=%d)", sessionDesc.Mode, daveVersion)
-			if c.DaveSession != nil {
-				c.DaveSession.OnSelectProtocolAck(daveVersion)
+			if dave != nil {
+				dave.OnSelectProtocolAck(daveVersion)
 			}
 
 		case HeartbeatACK:
@@ -319,9 +407,9 @@ func (c *Client) Connect(ctx context.Context) error {
 			var data struct {
 				UserIDs []string `json:"user_ids"`
 			}
-			if err := json.Unmarshal(p.Data, &data); err == nil && c.DaveSession != nil {
+			if err := json.Unmarshal(p.Data, &data); err == nil && dave != nil {
 				for _, uid := range data.UserIDs {
-					c.DaveSession.AddUser(godave.UserID(uid))
+					dave.AddUser(godave.UserID(uid))
 				}
 			}
 
@@ -337,8 +425,8 @@ func (c *Client) Connect(ctx context.Context) error {
 					}
 				}
 				c.mu.Unlock()
-				if c.DaveSession != nil {
-					c.DaveSession.RemoveUser(godave.UserID(data.UserID))
+				if dave != nil {
+					dave.RemoveUser(godave.UserID(data.UserID))
 				}
 			}
 
@@ -349,7 +437,9 @@ func (c *Client) Connect(ctx context.Context) error {
 			}
 			json.Unmarshal(p.Data, &d)
 			log.Printf("VOICE: Received DAVE PrepareTransition (id=%d)", d.TransitionID)
-			c.DaveSession.OnDavePrepareTransition(d.TransitionID, d.ProtocolVersion)
+			if dave != nil {
+				dave.OnDavePrepareTransition(d.TransitionID, d.ProtocolVersion)
+			}
 
 		case DaveExecuteTransition:
 			var d struct {
@@ -358,7 +448,9 @@ func (c *Client) Connect(ctx context.Context) error {
 			}
 			json.Unmarshal(p.Data, &d)
 			log.Printf("VOICE: Received DAVE ExecuteTransition (id=%d)", d.TransitionID)
-			c.DaveSession.OnDaveExecuteTransition(d.TransitionID)
+			if dave != nil {
+				dave.OnDaveExecuteTransition(d.TransitionID)
+			}
 
 		case DavePrepareEpoch:
 			var d struct {
@@ -367,28 +459,38 @@ func (c *Client) Connect(ctx context.Context) error {
 			}
 			json.Unmarshal(p.Data, &d)
 			log.Printf("VOICE: Received DAVE PrepareEpoch (epoch=%d)", d.Epoch)
-			c.DaveSession.OnDavePrepareEpoch(d.Epoch, d.ProtocolVersion)
+			if dave != nil {
+				dave.OnDavePrepareEpoch(d.Epoch, d.ProtocolVersion)
+			}
 
 		case DaveMlsExternalSenderPkg:
 			log.Printf("VOICE: Received DAVE MLS External Sender Package")
-			c.DaveSession.OnDaveMLSExternalSenderPackage(p.Data)
+			if dave != nil {
+				dave.OnDaveMLSExternalSenderPackage(p.Data)
+			}
 
 		case DaveMlsProposals:
 			log.Printf("VOICE: Received DAVE MLS Proposals")
-			c.DaveSession.OnDaveMLSProposals(p.Data)
+			if dave != nil {
+				dave.OnDaveMLSProposals(p.Data)
+			}
 
 		case DaveMlsAnnounceCommitTrans:
 			if len(p.Data) >= 2 {
 				transitionID := binary.BigEndian.Uint16(p.Data[0:2])
 				log.Printf("VOICE: Received DAVE MLS Announce Commit Transition (id=%d)", transitionID)
-				c.DaveSession.OnDaveMLSPrepareCommitTransition(transitionID, p.Data[2:])
+				if dave != nil {
+					dave.OnDaveMLSPrepareCommitTransition(transitionID, p.Data[2:])
+				}
 			}
 
 		case DaveMlsWelcome:
 			if len(p.Data) >= 2 {
 				transitionID := binary.BigEndian.Uint16(p.Data[0:2])
 				log.Printf("VOICE: Received DAVE MLS Welcome (id=%d)", transitionID)
-				c.DaveSession.OnDaveMLSWelcome(transitionID, p.Data[2:])
+				if dave != nil {
+					dave.OnDaveMLSWelcome(transitionID, p.Data[2:])
+				}
 			}
 
 		default:
@@ -399,7 +501,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		if gotReady && !udpDone {
 			udp, err := NewUDPConnection(ready.IP, ready.Port, ready.SSRC)
 			if err != nil {
-				return c.failConnect(err)
+				return fail(err)
 			}
 			c.mu.Lock()
 			c.UDP = udp
@@ -408,9 +510,9 @@ func (c *Client) Connect(ctx context.Context) error {
 			localIP, localPort, err := udp.DiscoverIPContext(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
-					return c.failConnect(ctx.Err())
+					return fail(ctx.Err())
 				}
-				return c.failConnect(err)
+				return fail(err)
 			}
 			log.Printf("VOICE: UDP Discovery -> local %s:%d", localIP, localPort)
 
@@ -424,22 +526,30 @@ func (c *Client) Connect(ctx context.Context) error {
 			}
 			log.Printf("VOICE: Sending SelectProtocol")
 			if err := c.sendPayload(SelectProtocol, sel); err != nil {
-				return c.failConnect(err)
+				return fail(err)
 			}
 			udpDone = true
 		}
 
 		// If we have both Ready and SessionDescription, check if DAVE is ready
 		if gotReady && gotSession {
-			if daveVersion == 0 || c.DaveSession == nil || c.DaveSession.Ready() || c.Token == "test-bypass" {
+			if daveVersion == 0 || dave == nil || dave.Ready() || token == "test-bypass" {
 				log.Printf("VOICE: Connection established and DAVE ready!")
 				c.mu.Lock()
+				if c.State != StateConnecting || c.handshakeDone != handshakeDone {
+					c.mu.Unlock()
+					return c.failConnection(errors.New("voice: connect canceled"), handshakeDone)
+				}
+				readerDone := make(chan struct{})
+				audioDone := make(chan struct{})
 				c.State = StateConnected
+				c.readerDone = readerDone
+				c.audioDone = audioDone
 				c.mu.Unlock()
 
 				// Start background goroutines
-				go c.daveReadLoop()
-				go c.audioReadLoop()
+				go c.daveReadLoopWithDone(readerDone)
+				go c.audioReadLoopWithDone(audioDone)
 				go c.udpKeepAlive(ctxHB, 5*time.Second)
 
 				// Initialize speaking state so server routes audio to us
@@ -449,7 +559,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		}
 	}
 
-	return c.failConnect(errors.New("voice: timed out waiting for Ready + SessionDescription + DaveReady"))
+	return fail(errors.New("voice: timed out waiting for Ready + SessionDescription + DaveReady"))
 }
 
 func voiceHandshakeContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -470,7 +580,13 @@ func containsVoiceMode(modes []string, wanted string) bool {
 
 // readPayload reads a single payload from the voice websocket.
 func (c *Client) readPayload() (*Payload, error) {
-	msgType, msg, err := c.Conn.ReadMessage()
+	c.mu.Lock()
+	conn := c.Conn
+	c.mu.Unlock()
+	if conn == nil {
+		return nil, errors.New("voice: websocket not connected")
+	}
+	msgType, msg, err := conn.ReadMessage()
 	if err != nil {
 		return nil, err
 	}
@@ -495,13 +611,45 @@ func (c *Client) readPayload() (*Payload, error) {
 	return &p, nil
 }
 
-// daveReadLoop continuously reads from the websocket and pumps events to the DAVE session
+// currentDaveSession snapshots the DAVE session under the client lock so
+// teardown can nil and close it without racing the readers.
+func (c *Client) currentDaveSession() godave.Session {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.DaveSession
+}
+
+// readerIsCurrent reports whether the reader identified by done still owns the
+// connected generation. A nil done (direct daveReadLoop callers/tests) is
+// always treated as current.
+func (c *Client) readerIsCurrent(done chan struct{}) bool {
+	if done == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readerDone == done && c.State == StateConnected
+}
+
+// daveReadLoop continuously reads from the websocket and pumps events to the DAVE session.
 func (c *Client) daveReadLoop() {
-	defer c.Disconnect()
+	c.daveReadLoopWithDone(nil)
+}
+
+func (c *Client) daveReadLoopWithDone(done chan struct{}) {
+	defer func() {
+		if done != nil {
+			close(done)
+		}
+		c.connectionLost(done, true)
+	}()
 	for {
 		p, err := c.readPayload()
 		if err != nil {
 			log.Printf("VOICE: daveReadLoop connection closed: %v", err)
+			return
+		}
+		if !c.readerIsCurrent(done) {
 			return
 		}
 
@@ -531,16 +679,21 @@ func (c *Client) daveReadLoop() {
 						delete(c.SSRCUsers, ssrc)
 					}
 				}
+				dave := c.DaveSession
 				c.mu.Unlock()
-				c.DaveSession.RemoveUser(godave.UserID(data.UserID))
+				if dave != nil {
+					dave.RemoveUser(godave.UserID(data.UserID))
+				}
 			}
 		case ClientsConnect:
 			var data struct {
 				UserIDs []string `json:"user_ids"`
 			}
 			if err := json.Unmarshal(p.Data, &data); err == nil {
-				for _, uid := range data.UserIDs {
-					c.DaveSession.AddUser(godave.UserID(uid))
+				if dave := c.currentDaveSession(); dave != nil {
+					for _, uid := range data.UserIDs {
+						dave.AddUser(godave.UserID(uid))
+					}
 				}
 			}
 
@@ -550,34 +703,48 @@ func (c *Client) daveReadLoop() {
 				ProtocolVersion uint16 `json:"protocol_version"`
 			}
 			json.Unmarshal(p.Data, &d)
-			c.DaveSession.OnDavePrepareTransition(d.TransitionID, d.ProtocolVersion)
+			if dave := c.currentDaveSession(); dave != nil {
+				dave.OnDavePrepareTransition(d.TransitionID, d.ProtocolVersion)
+			}
 		case DaveExecuteTransition:
 			var d struct {
 				TransitionID    uint16 `json:"transition_id"`
 				ProtocolVersion uint16 `json:"protocol_version"`
 			}
 			json.Unmarshal(p.Data, &d)
-			c.DaveSession.OnDaveExecuteTransition(d.TransitionID)
+			if dave := c.currentDaveSession(); dave != nil {
+				dave.OnDaveExecuteTransition(d.TransitionID)
+			}
 		case DavePrepareEpoch:
 			var d struct {
 				Epoch           int    `json:"epoch"`
 				ProtocolVersion uint16 `json:"protocol_version"`
 			}
 			json.Unmarshal(p.Data, &d)
-			c.DaveSession.OnDavePrepareEpoch(d.Epoch, d.ProtocolVersion)
+			if dave := c.currentDaveSession(); dave != nil {
+				dave.OnDavePrepareEpoch(d.Epoch, d.ProtocolVersion)
+			}
 		case DaveMlsExternalSenderPkg:
-			c.DaveSession.OnDaveMLSExternalSenderPackage(p.Data)
+			if dave := c.currentDaveSession(); dave != nil {
+				dave.OnDaveMLSExternalSenderPackage(p.Data)
+			}
 		case DaveMlsProposals:
-			c.DaveSession.OnDaveMLSProposals(p.Data)
+			if dave := c.currentDaveSession(); dave != nil {
+				dave.OnDaveMLSProposals(p.Data)
+			}
 		case DaveMlsAnnounceCommitTrans:
 			if len(p.Data) >= 2 {
 				transitionID := binary.BigEndian.Uint16(p.Data[0:2])
-				c.DaveSession.OnDaveMLSPrepareCommitTransition(transitionID, p.Data[2:])
+				if dave := c.currentDaveSession(); dave != nil {
+					dave.OnDaveMLSPrepareCommitTransition(transitionID, p.Data[2:])
+				}
 			}
 		case DaveMlsWelcome:
 			if len(p.Data) >= 2 {
 				transitionID := binary.BigEndian.Uint16(p.Data[0:2])
-				c.DaveSession.OnDaveMLSWelcome(transitionID, p.Data[2:])
+				if dave := c.currentDaveSession(); dave != nil {
+					dave.OnDaveMLSWelcome(transitionID, p.Data[2:])
+				}
 			}
 		default:
 			// silently ignore other opcodes
@@ -585,19 +752,155 @@ func (c *Client) daveReadLoop() {
 	}
 }
 
-func (c *Client) failConnect(err error) error {
+// teardownPlan is a snapshot of the resources owned by one connection
+// generation. It is captured under c.mu, then torn down outside the lock.
+type teardownPlan struct {
+	conn          Connection
+	udp           *UDPConnection
+	cancelHB      context.CancelFunc
+	readerDone    chan struct{}
+	audioDone     chan struct{}
+	hbDone        chan struct{}
+	handshakeDone chan struct{}
+	dave          godave.Session
+	done          chan struct{}
+	self          chan struct{}
+	readerSelf    bool
+}
+
+// beginTeardownLocked claims the current connection generation. The caller
+// must hold c.mu. It sets StateDisconnecting, nils the owning fields so new
+// SendOpus calls cannot use them, and returns the resources to close. self is
+// the done channel of the calling loop (if any), which runTeardown must not
+// wait on. readerSelf marks a caller that is the daveReadLoop goroutine.
+func (c *Client) beginTeardownLocked(preserveDave bool, self chan struct{}, readerSelf bool) *teardownPlan {
+	if c.State == StateIdle {
+		return nil
+	}
+	c.State = StateDisconnecting
+	p := &teardownPlan{
+		conn:          c.Conn,
+		udp:           c.UDP,
+		cancelHB:      c.cancelHB,
+		readerDone:    c.readerDone,
+		audioDone:     c.audioDone,
+		hbDone:        c.hbDone,
+		handshakeDone: c.handshakeDone,
+		done:          make(chan struct{}),
+		self:          self,
+		readerSelf:    readerSelf,
+	}
+	c.cancelHB = nil
+	c.UDP = nil
+	c.readerDone = nil
+	c.audioDone = nil
+	c.hbDone = nil
+	c.handshakeDone = nil
+	if !preserveDave {
+		p.dave = c.DaveSession
+		c.DaveSession = nil
+	}
+	c.teardownDone = p.done
+	return p
+}
+
+// runTeardown stops and joins the loops, closes the transport, and closes the
+// DAVE session when the plan captured one. It must not be called with c.mu or
+// c.writeMu held.
+func (c *Client) runTeardown(p *teardownPlan, endState ConnectionState) error {
+	if p.cancelHB != nil {
+		p.cancelHB()
+	}
+	if p.udp != nil {
+		_ = p.udp.Close()
+	}
+	var closeErr error
+	if p.conn != nil {
+		c.writeMu.Lock()
+		closeErr = p.conn.Close()
+		c.writeMu.Unlock()
+	}
+
+	// A Connection implementation is expected to unblock Read on Close, but
+	// teardown must not hang forever on one that does not. Bounded joins keep
+	// Disconnect/Reconnect/reconnect-on-error responsive; the generation checks
+	// in the reader loops prevent a late-exiting loop from using a new
+	// connection's state.
+	wait := func(done chan struct{}) {
+		if done == nil || done == p.self {
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(loopJoinTimeout):
+			slog.Debug("voice loop did not exit after teardown", "timeout", loopJoinTimeout)
+		}
+	}
+	wait(p.handshakeDone)
+	if !p.readerSelf {
+		wait(p.readerDone)
+	}
+	wait(p.audioDone)
+	wait(p.hbDone)
+
+	// Close the DAVE session only after every goroutine that can call it has
+	// stopped, and serialize with SendOpus so an in-flight frame can't race.
+	if p.dave != nil {
+		c.audioMu.Lock()
+		_ = p.dave.Close()
+		c.audioMu.Unlock()
+	}
+
 	c.mu.Lock()
-	if c.cancelHB != nil {
-		c.cancelHB()
-		c.cancelHB = nil
+	c.State = endState
+	if c.teardownDone == p.done {
+		c.teardownDone = nil
 	}
-	if c.UDP != nil {
-		c.UDP.Close()
-		c.UDP = nil
-	}
-	c.State = StateIdle
+	close(p.done)
 	c.mu.Unlock()
+	return closeErr
+}
+
+func (c *Client) failConnect(err error) error {
+	return c.failConnection(err, nil)
+}
+
+// failConnection tears down the current connection generation, including the
+// websocket and DAVE session, and returns err. self identifies the calling
+// loop when failConnection runs on a loop goroutine (heartbeat or handshake),
+// so teardown does not wait on itself.
+func (c *Client) failConnection(err error, self chan struct{}) error {
+	c.mu.Lock()
+	if c.State == StateIdle {
+		c.mu.Unlock()
+		return err
+	}
+	if c.State == StateDisconnecting {
+		done := c.teardownDone
+		c.mu.Unlock()
+		if self == nil && done != nil {
+			<-done
+		}
+		return err
+	}
+	plan := c.beginTeardownLocked(false, self, false)
+	c.mu.Unlock()
+	_ = c.runTeardown(plan, StateIdle)
 	return err
+}
+
+// connectionLost is called by the websocket reader when it exits. It only
+// tears down a connected generation; if a Reconnect or Disconnect already
+// claimed it, that owner joins the reader instead.
+func (c *Client) connectionLost(self chan struct{}, fromReader bool) {
+	c.mu.Lock()
+	if c.State != StateConnected {
+		c.mu.Unlock()
+		return
+	}
+	plan := c.beginTeardownLocked(false, self, fromReader)
+	c.mu.Unlock()
+	_ = c.runTeardown(plan, StateIdle)
 }
 
 func (c *Client) sendPayload(op int, data interface{}) error {
@@ -610,9 +913,15 @@ func (c *Client) sendPayload(op int, data interface{}) error {
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	conn := c.Conn
+	c.mu.Unlock()
+	if conn == nil {
+		return errors.New("voice: websocket not connected")
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return c.Conn.Write(pb)
+	return conn.Write(pb)
 }
 
 // sendBinaryPayload sends a binary opcode to the gateway.
@@ -623,12 +932,27 @@ func (c *Client) sendBinaryPayload(op int, data []byte) error {
 	msg[0] = byte(op)
 	copy(msg[1:], data)
 
+	c.mu.Lock()
+	conn := c.Conn
+	c.mu.Unlock()
+	if conn == nil {
+		return errors.New("voice: websocket not connected")
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return c.Conn.WriteBinary(msg)
+	return conn.WriteBinary(msg)
 }
 
 func (c *Client) audioReadLoop() {
+	c.audioReadLoopWithDone(nil)
+}
+
+func (c *Client) audioReadLoopWithDone(done chan struct{}) {
+	defer func() {
+		if done != nil {
+			close(done)
+		}
+	}()
 	c.audioReadLoopWithReader((*UDPConnection).Read)
 }
 
@@ -668,6 +992,14 @@ func (c *Client) audioReadLoopWithReader(read func(*UDPConnection) ([]byte, erro
 			slog.Debug("voice audio read stopped", "error", err)
 			return
 		}
+		// A teardown may have completed while this read was blocked; do not
+		// process a late packet against the replaced/closed generation.
+		c.mu.Lock()
+		currentUDP := c.UDP
+		c.mu.Unlock()
+		if currentUDP != initialUDP {
+			return
+		}
 
 		n := len(packet)
 
@@ -682,21 +1014,12 @@ func (c *Client) audioReadLoopWithReader(read func(*UDPConnection) ([]byte, erro
 			continue
 		}
 
-		// Handle RTP padding
-		hasPadding := (packet[0] & 0x20) != 0
-		if hasPadding {
-			paddingLen := int(packet[n-1])
-			if paddingLen <= 0 || paddingLen > n-rtpHeaderSize {
-				continue
-			}
-			n -= paddingLen
-		}
-
 		// Parse basic RTP header fields
 		sequence := binary.BigEndian.Uint16(packet[2:4])
 		timestamp := binary.BigEndian.Uint32(packet[4:8])
 		ssrc := binary.BigEndian.Uint32(packet[8:12])
 		hasExtension := (packet[0] & 0x10) != 0
+		hasPadding := (packet[0] & 0x20) != 0
 
 		// Calculate actual header size including CSRC
 		cc := int(packet[0] & 0x0F)
@@ -745,7 +1068,22 @@ func (c *Client) audioReadLoopWithReader(read func(*UDPConnection) ([]byte, erro
 			}
 			decryptedOffset += extensionLen
 		}
-		opus := decrypted[decryptedOffset:]
+		payload := decrypted[decryptedOffset:]
+
+		// RTP padding is part of the encrypted RTP payload, so it must be
+		// parsed from the decrypted payload end — not from the end of the
+		// wire packet, whose last bytes are the 4-byte rtpsize nonce suffix.
+		if hasPadding {
+			if len(payload) == 0 {
+				continue
+			}
+			paddingLen := int(payload[len(payload)-1])
+			if paddingLen <= 0 || paddingLen > len(payload) {
+				continue
+			}
+			payload = payload[:len(payload)-paddingLen]
+		}
+		opus := payload
 
 		// DAVE E2EE decryption
 		if dave != nil {
@@ -775,6 +1113,13 @@ func (c *Client) audioReadLoopWithReader(read func(*UDPConnection) ([]byte, erro
 }
 
 func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration) {
+	c.heartbeatLoopTracked(ctx, interval, nil)
+}
+
+func (c *Client) heartbeatLoopTracked(ctx context.Context, interval time.Duration, done chan struct{}) {
+	if done != nil {
+		defer close(done)
+	}
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
@@ -792,12 +1137,13 @@ func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration) {
 
 			if unacked > 2 {
 				log.Printf("VOICE ERROR: Zombie connection detected (missed 3 heartbeat ACKs)")
-				c.failConnect(errors.New("zombie connection detected"))
+				c.failConnection(errors.New("zombie connection detected"), done)
 				return
 			}
 
 			if err := c.sendPayload(Heartbeat, time.Now().UnixNano()); err != nil {
 				log.Printf("VOICE ERROR: failed to send heartbeat: %v", err)
+				c.failConnection(fmt.Errorf("voice: heartbeat write failed: %w", err), done)
 				return
 			}
 		}
@@ -806,72 +1152,92 @@ func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration) {
 
 // Disconnect gracefully closes the voice connection.
 func (c *Client) Disconnect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.State == StateIdle {
-		return errors.New("voice: client is already idle")
+	for {
+		c.mu.Lock()
+		switch c.State {
+		case StateIdle:
+			c.mu.Unlock()
+			return errors.New("voice: client is already idle")
+		case StateDisconnecting:
+			done := c.teardownDone
+			c.mu.Unlock()
+			if done == nil {
+				return errors.New("voice: client is already disconnecting")
+			}
+			<-done
+			continue
+		}
+		plan := c.beginTeardownLocked(false, nil, false)
+		c.mu.Unlock()
+		return c.runTeardown(plan, StateIdle)
 	}
-
-	c.State = StateDisconnecting
-
-	if c.cancelHB != nil {
-		c.cancelHB()
-		c.cancelHB = nil
-	}
-
-	if c.UDP != nil {
-		c.UDP.Close()
-		c.UDP = nil
-	}
-
-	if c.DaveSession != nil {
-		c.DaveSession.Close()
-	}
-
-	c.writeMu.Lock()
-	err := c.Conn.Close()
-	c.writeMu.Unlock()
-	c.State = StateIdle
-	return err
 }
 
 // Reconnect disconnects and then reconnects the voice client, but preserves the DAVE session.
 func (c *Client) Reconnect(ctx context.Context) error {
 	c.mu.Lock()
-
 	if c.State != StateConnected {
 		c.mu.Unlock()
 		return errors.New("voice: client is not connected")
 	}
-
-	// Preserve DaveSession
-	dave := c.DaveSession
-	c.DaveSession = nil // prevent Disconnect from closing it
-
+	// Claim the connection and preserve the DAVE session for the new socket.
+	plan := c.beginTeardownLocked(true, nil, false)
 	c.mu.Unlock()
 
-	if err := c.Disconnect(); err != nil {
+	if err := c.runTeardown(plan, StateReconnecting); err != nil {
+		c.abortReconnect()
 		return err
 	}
 
 	c.mu.Lock()
-	c.DaveSession = dave
+	if c.State != StateReconnecting {
+		c.mu.Unlock()
+		return errors.New("voice: reconnect canceled")
+	}
 	factory := c.ConnFactory
 	endpoint := c.Endpoint
 	c.mu.Unlock()
 	if factory == nil {
+		c.abortReconnect()
 		return errors.New("voice: connection factory is required for reconnect")
 	}
 	conn, err := factory(endpoint)
 	if err != nil {
+		c.abortReconnect()
 		return err
 	}
 	c.mu.Lock()
+	if c.State != StateReconnecting {
+		c.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return errors.New("voice: reconnect canceled")
+	}
 	c.Conn = conn
 	c.mu.Unlock()
 
-	return c.Connect(ctx)
+	return c.connect(ctx, true)
+}
+
+// abortReconnect cleans up a preserved DAVE session when Reconnect cannot
+// reach the handshake phase. It is a no-op if another teardown already claimed
+// the connection.
+func (c *Client) abortReconnect() {
+	c.mu.Lock()
+	if c.State != StateReconnecting {
+		c.mu.Unlock()
+		return
+	}
+	dave := c.DaveSession
+	c.DaveSession = nil
+	c.State = StateIdle
+	c.mu.Unlock()
+	if dave != nil {
+		c.audioMu.Lock()
+		_ = dave.Close()
+		c.audioMu.Unlock()
+	}
 }
 
 // godave.Callbacks implementation
@@ -968,12 +1334,22 @@ func (c *Client) udpKeepAlive(ctx context.Context, interval time.Duration) {
 
 // SendOpus sends an Opus audio frame using aead_aes256_gcm_rtpsize encryption.
 func (c *Client) SendOpus(opus []byte) error {
+	// Keep the DAVE session alive until encryption finishes: teardown closes
+	// the session under audioMu after joining the reader loops.
+	c.audioMu.Lock()
+	defer c.audioMu.Unlock()
+
 	c.mu.Lock()
+	if c.State != StateConnected {
+		c.mu.Unlock()
+		return errors.New("voice: client is not connected")
+	}
 	udp := c.UDP
 	seq := c.Sequence
 	ts := c.Timestamp
 	ssrc := c.SSRC
 	aead := c.aead
+	dave := c.DaveSession
 	// Prevent nonce reuse: if the counter is at its maximum value, the
 	// next increment would wrap to 0 and reuse a nonce, breaking GCM.
 	// The caller must re-establish the voice session to get a new key.
@@ -981,19 +1357,23 @@ func (c *Client) SendOpus(opus []byte) error {
 		c.mu.Unlock()
 		return errors.New("voice: nonce counter overflow, reconnection required")
 	}
+	if udp == nil {
+		c.mu.Unlock()
+		return errors.New("voice: udp not connected")
+	}
+	if aead == nil {
+		c.mu.Unlock()
+		return errors.New("voice: encryption key not set")
+	}
 	nonce := c.NonceCounter
 	c.Sequence++
 	c.Timestamp += 960
 	c.NonceCounter++
 	c.mu.Unlock()
 
-	if udp == nil {
-		return errors.New("voice: udp not connected")
-	}
-	if aead == nil {
-		return errors.New("voice: encryption key not set")
-	}
-	if shouldHoldDAVEFrames(c.DaveSession) {
+	// The session was snapshotted under c.mu. Check readiness outside the
+	// client lock because a DAVE session's callbacks may need c.mu.
+	if shouldHoldDAVEFrames(dave) {
 		return errors.New("voice: DAVE session not ready")
 	}
 
@@ -1002,10 +1382,10 @@ func (c *Client) SendOpus(opus []byte) error {
 
 	// E2EE OPUS encryption (DAVE MLS)
 	payload := opus
-	if c.DaveSession != nil {
-		maxLen := c.DaveSession.MaxEncryptedFrameSize(len(opus))
+	if dave != nil {
+		maxLen := dave.MaxEncryptedFrameSize(len(opus))
 		e2eeFrame := make([]byte, maxLen)
-		n, err := c.DaveSession.Encrypt(ssrc, opus, e2eeFrame)
+		n, err := dave.Encrypt(ssrc, opus, e2eeFrame)
 		if err != nil {
 			log.Printf("VOICE ERROR: DAVE Encrypt failed: %v", err)
 			return fmt.Errorf("voice: DAVE encryption failed: %w", err)

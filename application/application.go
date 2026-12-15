@@ -11,11 +11,14 @@ import (
 
 // Application represents a Discord application.
 type Application struct {
-	ID                                snowflake.ID   `json:"id,string"`
-	Name                              string         `json:"name"`
-	Icon                              *string        `json:"icon"`
-	IconHash                          *string        `json:"icon_hash,omitempty"`
-	Description                       string         `json:"description"`
+	ID          snowflake.ID `json:"id,string"`
+	Name        string       `json:"name"`
+	Icon        *string      `json:"icon"`
+	IconHash    *string      `json:"icon_hash,omitempty"`
+	Description string       `json:"description"`
+	// Type is the application's type, such as 4 for guild role subscriptions.
+	// The API returns null when the application has no specific type.
+	Type                              *int           `json:"type,omitempty"`
 	RPCOrigins                        []string       `json:"rpc_origins,omitempty"`
 	BotPublic                         bool           `json:"bot_public"`
 	BotRequireCodeGrant               bool           `json:"bot_require_code_grant"`
@@ -24,10 +27,13 @@ type Application struct {
 	PrivacyPolicyURL                  string         `json:"privacy_policy_url,omitempty"`
 	Owner                             *users.User    `json:"owner,omitempty"`
 	VerifyKey                         string         `json:"verify_key"`
+	MaxParticipants                   *int           `json:"max_participants,omitempty"`
 	Team                              *Team          `json:"team"`
 	GuildID                           snowflake.ID   `json:"guild_id,string,omitempty"`
 	PrimarySKUID                      snowflake.ID   `json:"primary_sku_id,string,omitempty"`
 	Slug                              string         `json:"slug,omitempty"`
+	ConjureProjectID                  snowflake.ID   `json:"conjure_project_id,string,omitempty"`
+	VibegrationsProjectID             snowflake.ID   `json:"vibegrations_project_id,string,omitempty"`
 	CoverImage                        *string        `json:"cover_image,omitempty"`
 	Flags                             int            `json:"flags,omitempty"`
 	ApproximateGuildCount             int            `json:"approximate_guild_count,omitempty"`
@@ -52,6 +58,7 @@ type Application struct {
 	IntegrationTypesConfig map[string]IntegrationTypeConfig `json:"integration_types_config,omitempty"`
 	EventWebhooksURL       string                           `json:"event_webhooks_url,omitempty"`
 	EventWebhooksStatus    int                              `json:"event_webhooks_status,omitempty"`
+	EligibleOAuth2Scopes   []string                         `json:"eligible_oauth2_scopes,omitempty"`
 	// EventWebhooksTypes contains legacy numeric event values.
 	// Deprecated: Discord sends event type names; use EventWebhookTypeNames.
 	EventWebhooksTypes []int `json:"event_webhooks_types,omitempty"`

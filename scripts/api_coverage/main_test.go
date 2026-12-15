@@ -176,6 +176,53 @@ func TestRestOperationsFindsRepresentativeRoutes(t *testing.T) {
 	}
 }
 
+func TestOAuth2OperationsFindsRepresentativeRoutes(t *testing.T) {
+	operations, err := oauth2Operations(filepath.Join("..", "..", "oauth2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []operation{
+		{method: "GET", path: "/oauth2/@me"},
+		{method: "GET", path: "/oauth2/applications/@me"},
+		{method: "POST", path: "/oauth2/token"},
+		{method: "POST", path: "/oauth2/token/revoke"},
+	} {
+		if _, ok := operations[want]; !ok {
+			t.Errorf("representative OAuth2 route %v not detected", want)
+		}
+	}
+}
+
+func TestOAuth2OperationsFindsURLConstantsAndAbsoluteURLs(t *testing.T) {
+	dir := t.TempDir()
+	source := `package oauth2
+const TokenURL = "https://discord.com/api/oauth2/token"
+func (c *Client) f(ctx any) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, TokenURL, nil)
+	_ = req
+	_ = c.bearerRequest(ctx, "token", "GET", "https://discord.com/api/v10/oauth2/@me", nil, nil)
+	_ = c.bearerRequest(ctx, "token", "GET", "https://discord.com/oauth2/authorize", nil, nil)
+}`
+	if err := os.WriteFile(filepath.Join(dir, "routes.go"), []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	operations, err := oauth2Operations(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []operation{
+		{method: "POST", path: "/oauth2/token"},
+		{method: "GET", path: "/oauth2/@me"},
+	} {
+		if _, ok := operations[want]; !ok {
+			t.Errorf("OAuth2 route %v not detected from URL constant or absolute URL", want)
+		}
+	}
+	if _, ok := operations[operation{method: "GET", path: "/oauth2/authorize"}]; ok {
+		t.Error("non-API authorization URL was reported as a REST operation")
+	}
+}
+
 func TestExportedStructs(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "models.go"), []byte("package models\ntype Guild struct{}\ntype internal struct{}\ntype GuildID string\n"), 0o600); err != nil {

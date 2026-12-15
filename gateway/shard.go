@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -16,6 +17,8 @@ import (
 // ShardDelay is the minimum time between starting consecutive shard connections,
 // as required by Discord's gateway rate limits.
 const ShardDelay = 5 * time.Second
+
+const defaultGatewayBotURL = "https://discord.com/api/v10/gateway/bot"
 
 // ShardID identifies a specific shard in a sharded gateway setup.
 type ShardID struct {
@@ -38,6 +41,13 @@ type ShardManager struct {
 	mu      sync.RWMutex
 	token   string
 	intents intents.Intent
+
+	// startMu serializes Start calls without blocking Shutdown or Broadcast.
+	startMu sync.Mutex
+	// shuttingDown is set while Shutdown runs; shutdownEpoch is bumped at the
+	// start and end of Shutdown so an in-flight Start can detect it.
+	shuttingDown  bool
+	shutdownEpoch uint64
 
 	numShards int
 	// shardIDs is nil when this manager owns every shard. A non-nil slice lets
@@ -66,6 +76,9 @@ type ShardManager struct {
 	cache      cache.Cache
 
 	identifyTracker *IdentifyTracker
+
+	// gatewayBotURL is overridable for tests.
+	gatewayBotURL string
 }
 
 // shardEntry holds per-shard state.
@@ -93,6 +106,7 @@ func NewShardManager(token string, numShards int, gatewayIntents intents.Intent)
 		Dispatcher:      NewDispatcher(),
 		identifyTracker: NewIdentifyTracker(),
 		cache:           cache.NewMemoryCache(),
+		gatewayBotURL:   defaultGatewayBotURL,
 	}
 }
 
@@ -248,22 +262,50 @@ type gatewayBotResponse struct {
 
 // Start connects and starts all shards sequentially with the required delay
 // between each connection. It returns an error if any shard fails to start.
+//
+// The manager lock is only held while reading or mutating manager state, never
+// across the gateway/bot HTTP request, shard delays or connection creation, so
+// Broadcast and Shutdown can proceed while Start is waiting.
 func (sm *ShardManager) Start(ctx context.Context) error {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	sm.startMu.Lock()
+	defer sm.startMu.Unlock()
 
-	if sm.connFactory == nil && sm.connURLFactory == nil {
+	sm.mu.Lock()
+	if sm.shuttingDown {
+		sm.mu.Unlock()
+		return fmt.Errorf("gateway: shard manager is shutting down")
+	}
+	connFactory := sm.connFactory
+	connURLFactory := sm.connURLFactory
+	if connFactory == nil && connURLFactory == nil {
+		sm.mu.Unlock()
 		return fmt.Errorf("gateway: connection factory not set, call SetConnectionFactory before Start")
 	}
+	var ownedShardIDs []int
+	if sm.shardIDs != nil {
+		ownedShardIDs = make([]int, len(sm.shardIDs))
+		copy(ownedShardIDs, sm.shardIDs)
+	}
+	numShards := sm.numShards
+	token := sm.token
+	gatewayURL := sm.gatewayURL
+	shardDelay := sm.shardDelay
+	gatewayBotURL := sm.gatewayBotURL
+	identifyTracker := sm.identifyTracker
+	epoch := sm.shutdownEpoch
+	sm.mu.Unlock()
 
 	var maxConcurrency = 1
 
-	if sm.numShards == 0 {
-		req, err := http.NewRequestWithContext(ctx, "GET", "https://discord.com/api/v10/gateway/bot", nil)
+	if numShards == 0 {
+		if gatewayBotURL == "" {
+			gatewayBotURL = defaultGatewayBotURL
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", gatewayBotURL, nil)
 		if err != nil {
 			return fmt.Errorf("gateway: failed to create request for gateway/bot: %w", err)
 		}
-		req.Header.Set("Authorization", "Bot "+sm.token)
+		req.Header.Set("Authorization", "Bot "+token)
 
 		// Use a dedicated client with a timeout instead of http.DefaultClient,
 		// which has no timeout and can block indefinitely if the caller's
@@ -284,32 +326,45 @@ func (sm *ShardManager) Start(ctx context.Context) error {
 			return fmt.Errorf("gateway: failed to decode gateway/bot response: %w", err)
 		}
 
-		sm.numShards = botResp.Shards
-		if sm.numShards < 1 {
-			sm.numShards = 1
+		numShards = botResp.Shards
+		if numShards < 1 {
+			numShards = 1
 		}
-		if botResp.SessionStartLimit != nil && botResp.SessionStartLimit.MaxConcurrency > 0 {
-			maxConcurrency = botResp.SessionStartLimit.MaxConcurrency
+		sm.mu.Lock()
+		if sm.shuttingDown || sm.shutdownEpoch != epoch {
+			sm.mu.Unlock()
+			return fmt.Errorf("gateway: shard manager shut down during Start")
+		}
+		sm.numShards = numShards
+		sm.mu.Unlock()
+		if limit := botResp.SessionStartLimit; limit != nil {
+			if limit.MaxConcurrency > 0 {
+				maxConcurrency = limit.MaxConcurrency
+			}
+			if identifyTracker != nil {
+				identifyTracker.SeedSessionStartLimit(*limit)
+			}
 		}
 	}
 
-	ownedShardIDs := sm.shardIDs
 	if ownedShardIDs == nil {
-		ownedShardIDs = make([]int, sm.numShards)
+		ownedShardIDs = make([]int, numShards)
 		for i := range ownedShardIDs {
 			ownedShardIDs[i] = i
 		}
 	}
 	for _, shardID := range ownedShardIDs {
-		if shardID >= sm.numShards {
-			return fmt.Errorf("gateway: shard ID %d is outside total shard count %d", shardID, sm.numShards)
+		if shardID >= numShards {
+			return fmt.Errorf("gateway: shard ID %d is outside total shard count %d", shardID, numShards)
 		}
 	}
 
 	// Re-allocate shards slice for the locally owned shards.
+	sm.mu.Lock()
 	if cap(sm.shards) < len(ownedShardIDs) {
 		sm.shards = make([]*shardEntry, 0, len(ownedShardIDs))
 	}
+	sm.mu.Unlock()
 
 	// Group shards into buckets. Shards in the same bucket start concurrently.
 	// Buckets start sequentially with ShardDelay between them.
@@ -335,32 +390,40 @@ func (sm *ShardManager) Start(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(sm.shardDelay):
+			case <-time.After(shardDelay):
 			}
 		}
 
 		for _, shardIdx := range bucket {
-			shardID := ShardID{ShardID: shardIdx, NumShards: sm.numShards}
+			if sm.startAborted(epoch) {
+				return fmt.Errorf("gateway: shard manager shut down during Start")
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			shardID := ShardID{ShardID: shardIdx, NumShards: numShards}
 
 			var conn Connection
 			var err error
-			if sm.connURLFactory != nil {
-				conn, err = sm.connURLFactory(sm.gatewayURL, shardID)
+			if connURLFactory != nil {
+				conn, err = connURLFactory(gatewayURL, shardID)
 			} else {
-				conn, err = sm.connFactory(shardID)
+				conn, err = connFactory(shardID)
 			}
+			conn, err = checkedConnection(conn, err)
 			if err != nil {
 				return fmt.Errorf("gateway: failed to create connection for shard %s: %w", shardID, err)
 			}
 
 			connect := func(url string) (Connection, error) {
-				if sm.connURLFactory != nil {
+				if connURLFactory != nil {
 					if url == "" {
-						url = sm.gatewayURL
+						url = gatewayURL
 					}
-					return sm.connURLFactory(url, shardID)
+					return checkedConnection(connURLFactory(url, shardID))
 				}
-				return sm.connFactory(shardID)
+				return checkedConnection(connFactory(shardID))
 			}
 			client := sm.newShardClient(shardID, conn, connect)
 
@@ -373,26 +436,68 @@ func (sm *ShardManager) Start(ctx context.Context) error {
 				done:   make(chan struct{}),
 			}
 
-			go sm.runShard(shardCtx, entry, client, connect)
-
+			sm.mu.Lock()
+			if sm.shuttingDown || sm.shutdownEpoch != epoch || ctx.Err() != nil {
+				sm.mu.Unlock()
+				shardCancel()
+				_ = conn.Close()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return fmt.Errorf("gateway: shard manager shut down during Start")
+			}
 			sm.shards = append(sm.shards, entry)
+			sm.mu.Unlock()
+
+			go sm.runShard(shardCtx, entry, client, connect)
 		}
 	}
 
 	return nil
 }
 
+// startAborted reports whether a Shutdown started or completed since epoch was
+// captured by Start.
+func (sm *ShardManager) startAborted(epoch uint64) bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.shuttingDown || sm.shutdownEpoch != epoch
+}
+
+// checkedConnection validates the result of a connection factory.
+func checkedConnection(conn Connection, err error) (Connection, error) {
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil {
+		return nil, errors.New("gateway: connection factory returned a nil connection")
+	}
+	return conn, nil
+}
+
 func (sm *ShardManager) newShardClient(id ShardID, conn Connection, connect func(string) (Connection, error)) *Client {
-	client := NewClient(conn, sm.Dispatcher)
+	sm.mu.RLock()
+	token := sm.token
+	gatewayIntents := sm.intents
+	cacheStore := sm.cache
+	compressed := sm.compressed
+	capabilities := sm.capabilities
+	dispatcher := sm.Dispatcher
+	tracker := sm.identifyTracker
+	gatewayURL := sm.gatewayURL
+	sm.mu.RUnlock()
+
+	client := NewClient(conn, dispatcher)
 	client.Session = NewSession()
-	client.Cache = sm.cache
-	client.Compressed = sm.compressed
-	client.SetToken(sm.token)
-	client.Intents = sm.intents
-	client.Capabilities = sm.capabilities
+	client.Cache = cacheStore
+	client.Compressed = compressed
+	client.SetToken(token)
+	client.Intents = gatewayIntents
+	client.Capabilities = capabilities
 	client.Shard = id.ToIdentifyShard()
-	client.IdentifyTracker = sm.identifyTracker
+	client.IdentifyTracker = tracker
 	client.ConnFactory = connect
+	client.GatewayURL = gatewayURL
 	return client
 }
 
@@ -472,6 +577,8 @@ func (sm *ShardManager) Shutdown(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	sm.mu.Lock()
+	sm.shuttingDown = true
+	sm.shutdownEpoch++
 	entries := append([]*shardEntry(nil), sm.shards...)
 	clients := make([]*Client, 0, len(entries))
 	for _, entry := range entries {
@@ -486,7 +593,7 @@ func (sm *ShardManager) Shutdown(ctx context.Context) error {
 
 	for _, client := range clients {
 		// Close the underlying connection to unblock Read().
-		if err := client.Conn.Close(); err != nil && firstErr == nil {
+		if err := client.CloseConn(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -504,6 +611,8 @@ func (sm *ShardManager) Shutdown(ctx context.Context) error {
 
 	sm.mu.Lock()
 	sm.shards = nil
+	sm.shutdownEpoch++
+	sm.shuttingDown = false
 	sm.mu.Unlock()
 	return firstErr
 }

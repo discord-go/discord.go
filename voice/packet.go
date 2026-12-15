@@ -37,6 +37,13 @@ func (h *RTPHeader) Marshal() []byte {
 	return buf
 }
 
+// ParseRTPHeader parses a plain RTP packet. data must contain the RTP header
+// and payload only: it must not include the 4-byte aead_aes256_gcm_rtpsize
+// nonce suffix, and any RTP padding must be present in the payload (that is,
+// the packet must already be decrypted). The RTP padding length byte is read
+// from the end of data, so callers handling rtpsize packets should strip the
+// nonce suffix, decrypt the payload, and parse/trim padding from the decrypted
+// payload themselves before calling ParseRTPHeader.
 func ParseRTPHeader(data []byte) (*RTPHeader, error) {
 	if len(data) < 12 {
 		return nil, errors.New("voice: packet too short")

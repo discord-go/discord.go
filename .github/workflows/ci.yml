@@ -3,10 +3,17 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
 
 permissions:
   contents: read
+
+env:
+  # Use the Go toolchain installed by setup-go. A go.mod that raises the
+  # minimum Go version must fail the matching matrix job instead of silently
+  # downloading a newer toolchain.
+  GOTOOLCHAIN: local
 
 jobs:
   test:
@@ -92,3 +99,28 @@ jobs:
           for module in . dave-go dave-go/mls-go dave-go/godave; do
             (cd "$module" && go test ./...)
           done
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.22.0'
+      - name: Install Redis for distributed limiter tests
+        run: |
+          if ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y redis-server
+          fi
+      - name: Run tests with coverage
+        run: go test -coverprofile=coverage.out ./...
+      - name: Summarize coverage
+        run: go tool cover -func=coverage.out | tail -n 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: coverage.out
+          if-no-files-found: ignore

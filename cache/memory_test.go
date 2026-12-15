@@ -137,6 +137,30 @@ func TestMemoryCache_MaxSize(t *testing.T) {
 	}
 }
 
+func TestMemoryCacheEvictionPrefersExpiredEntries(t *testing.T) {
+	c := NewMemoryCache(WithMaxSize(2))
+	now := time.Now().UnixNano()
+	c.items["expired"] = item{value: "expired", expiration: now - int64(time.Second)}
+	c.items["live"] = item{value: "live", expiration: now + int64(time.Hour)}
+
+	c.Set("new", "new")
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if _, ok := c.items["expired"]; ok {
+		t.Fatal("expired entry was not evicted first")
+	}
+	if _, ok := c.items["live"]; !ok {
+		t.Fatal("live entry was evicted while an expired entry was present")
+	}
+	if _, ok := c.items["new"]; !ok {
+		t.Fatal("new entry was not stored")
+	}
+	if len(c.items) != 2 {
+		t.Fatalf("cache size = %d, want 2", len(c.items))
+	}
+}
+
 func TestMemoryCache_Concurrency(t *testing.T) {
 	c := NewMemoryCache()
 	var wg sync.WaitGroup

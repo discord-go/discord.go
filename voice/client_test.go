@@ -60,6 +60,52 @@ func TestAudioReadLoopContinuesAfterIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestAudioReadLoopTrimsRTPPaddingFromDecryptedRtpsizePayload(t *testing.T) {
+	var key [32]byte
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	header := NewRTPHeader(7, 960, 99)
+	header.Padding = true
+	opus := []byte{0x11, 0x22, 0x33}
+	// RFC 3550 padding: trailing padding bytes whose final byte is the count,
+	// including the count byte itself. It is part of the encrypted RTP payload.
+	plaintext := append(append([]byte(nil), opus...), 0x00, 0x00, 0x00, 0x04)
+	packet, err := EncryptAEAD(key, header.Marshal(), plaintext, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewClient(&mockConn{}, 1, 2, 3)
+	c.UDP = &UDPConnection{}
+	c.aead = aead
+	c.SSRCUsers[99] = "speaker"
+	received := 0
+	c.OnAudioPacket = func(user string, sequence uint16, _ uint32, data []byte) {
+		received++
+		if user != "speaker" || sequence != 7 || string(data) != string(opus) {
+			t.Errorf("unexpected audio packet: %q %d %v", user, sequence, data)
+		}
+	}
+	reads := 0
+	c.audioReadLoopWithReader(func(*UDPConnection) ([]byte, error) {
+		reads++
+		if reads == 1 {
+			return packet, nil
+		}
+		return nil, io.EOF
+	})
+	if received != 1 {
+		t.Fatalf("received %d padded packets, want 1", received)
+	}
+}
+
 func TestVoiceHandshakeContextUsesDefaultOrCallerDeadline(t *testing.T) {
 	before := time.Now()
 	ctx, cancel := voiceHandshakeContext(context.Background())

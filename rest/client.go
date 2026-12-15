@@ -17,14 +17,29 @@ type Client struct {
 	BaseURL    string
 
 	// MaxRetries caps how many times a request is retried after a 429
-	// response. Zero disables the cap (unbounded retries, the historical
-	// behavior); a positive value bounds the total number of retries.
+	// response. New sets it to DefaultMaxRetries so a permanently
+	// rate-limited route still returns a *RateLimitError. A positive value
+	// bounds the total number of retries; an explicit zero (or negative)
+	// disables the cap and retries until the request succeeds or its context
+	// is done (the historical behavior for callers constructing a Client
+	// directly).
 	MaxRetries int
+
+	// MaxFileSize caps the size in bytes of each file uploaded with a
+	// multipart request. It is enforced while reading the file, so an
+	// oversized stream is not buffered in full. Zero (or a negative value)
+	// uses DefaultMaxFileSize. New sets it to DefaultMaxFileSize.
+	MaxFileSize int64
 
 	invalidMu         sync.Mutex
 	invalidTimestamps [9500]time.Time
 	invalidIdx        int
 }
+
+// DefaultMaxRetries is the retry cap applied by New to Client.MaxRetries. It
+// bounds the 429 retry loop so a sustained rate limit cannot spin forever when
+// the request context is context.Background().
+const DefaultMaxRetries = 5
 
 // AuthMode controls the authorization header used by REST requests.
 type AuthMode string
@@ -44,11 +59,13 @@ func New(token string, limiter ratelimit.Limiter, httpClient http.Client) *Clien
 		limiter = ratelimit.NewLimiter(ratelimit.NewMemoryStore())
 	}
 	return &Client{
-		token:      token,
-		AuthMode:   AuthBot,
-		HTTPClient: httpClient,
-		Limiter:    limiter,
-		BaseURL:    "https://discord.com/api/v10",
+		token:       token,
+		AuthMode:    AuthBot,
+		HTTPClient:  httpClient,
+		Limiter:     limiter,
+		BaseURL:     "https://discord.com/api/v10",
+		MaxRetries:  DefaultMaxRetries,
+		MaxFileSize: DefaultMaxFileSize,
 	}
 }
 

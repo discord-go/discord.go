@@ -69,16 +69,30 @@ func (c *MemoryCache) Set(key string, value any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	now := time.Now().UnixNano()
 	var exp int64
 	if c.options.TTL > 0 {
-		exp = time.Now().Add(c.options.TTL).UnixNano()
+		exp = now + c.options.TTL.Nanoseconds()
 	}
 
-	// Simple eviction policy: evict a random element if full
+	// Prefer removing entries that are already expired over evicting live
+	// entries when the cache is full.
 	if c.options.MaxSize > 0 && len(c.items) >= c.options.MaxSize {
-		// Only delete if the key is not already present, or if it is present it would just replace it.
-		// So if the key isn't in there, we need to free 1 space.
+		// Only delete if the key is not already present; updating an existing
+		// key does not need a new slot.
 		if _, ok := c.items[key]; !ok {
+			for k, v := range c.items {
+				if v.expiration > 0 && now > v.expiration {
+					delete(c.items, k)
+				}
+			}
+		}
+		// Still full: evict live entries as a last resort until there is
+		// room for the new key.
+		for len(c.items) >= c.options.MaxSize {
+			if _, ok := c.items[key]; ok {
+				break
+			}
 			for k := range c.items {
 				delete(c.items, k)
 				break

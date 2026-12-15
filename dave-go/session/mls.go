@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -142,7 +143,9 @@ func (s *Session) ensurePendingKeyPackageLocked() error {
 	s.pendingKeyPackage = append([]byte(nil), kp...)
 	if s.callbacks != nil {
 		// libdave sends the marshaled KeyPackage directly for opcode 26.
-		if err := s.retrySend(func() error { return s.callbacks.SendMLSKeyPackage(kp) }); err != nil {
+		if err := s.retrySendWithGuard(func() error { return s.callbacks.SendMLSKeyPackage(kp) }, func() bool {
+			return bytes.Equal(s.pendingKeyPackage, kp)
+		}); err != nil {
 			return fmt.Errorf("send mls key package: %w", err)
 		}
 	}
@@ -848,6 +851,13 @@ func (s *Session) invalidateAndResendKeyPackageLocked() {
 	// AFTER this invalidation, not one that was already active before.
 	s.resetEpochReadyLocked()
 	if err := s.ensurePendingKeyPackageLocked(); err != nil {
+		if errors.Is(err, errRetrySuperseded) {
+			// The session was reset (for example by select_protocol_ack or a
+			// newer invalidation) while the old key package was being retried.
+			// That newer state owns the recovery handshake; do not arm a
+			// watchdog or send the stale key package again.
+			return
+		}
 		if isShardNotReady(err) {
 			s.stats.RecoveryAttemptsTransport++
 			s.logger.Warn(
@@ -997,7 +1007,18 @@ func (s *Session) commitProposalsLocked() error {
 		return nil
 	}
 	s.logger.Debug("commitProposalsLocked: sending commit/welcome to gateway", "payload_size", len(payload))
-	if err := s.retrySend(func() error { return s.callbacks.SendMLSCommitWelcome(payload) }); err != nil {
+	pendingEpoch := s.pendingEpoch
+	if err := s.retrySendWithGuard(func() error { return s.callbacks.SendMLSCommitWelcome(payload) }, func() bool {
+		return len(s.pendingCommitBytes) > 0 &&
+			bytes.Equal(s.pendingCommitBytes, commit) &&
+			s.pendingEpoch == pendingEpoch
+	}); err != nil {
+		if errors.Is(err, errRetrySuperseded) {
+			// The pending commit was superseded while waiting for the gateway
+			// (e.g. a reconnect reset or another transition executed). Do not
+			// roll back the newer state or start a watchdog for the stale one.
+			return err
+		}
 		if isShardNotReady(err) {
 			// Transport down: roll back the local commit so the in-memory MLS
 			// state stays consistent with the gateway (which never got our commit).

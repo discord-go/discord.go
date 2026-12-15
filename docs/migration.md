@@ -57,9 +57,10 @@ resolve; without them it returns zero ("unknown", not "no permissions").
 ### Rate limits are built in
 
 The REST client waits on rate-limit headers and retries 429s automatically.
-Set `rest.Client.MaxRetries` to bound the retry loop (it returns
-`*rest.RateLimitError` when exhausted); the default is unbounded. Inspect
-budget with `rest.Client.BucketState(route)`.
+`rest.New` bounds the retry loop with `rest.DefaultMaxRetries` (5) and returns
+`*rest.RateLimitError` when exhausted; set `rest.Client.MaxRetries` to choose a
+different budget (zero on a directly constructed client keeps the historical
+unbounded behavior). Inspect budget with `rest.Client.BucketState(route)`.
 
 ## Common Gotchas
 

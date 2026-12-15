@@ -29,10 +29,12 @@ transport error. Custom limiters can implement `ratelimit.RouteReserver` to
 coordinate the same request lifecycle; `Limiter` and `RouteLimiter` remain
 supported.
 
-`Client.MaxRetries` bounds the 429 retry loop. When set to a positive value,
-the client gives up after that many retries and returns `*RateLimitError`
-instead of retrying forever; zero (the default) keeps the historical unbounded
-behavior. Every 429 honors this budget, including responses without a usable
+`Client.MaxRetries` bounds the 429 retry loop. `rest.New` sets it to
+`rest.DefaultMaxRetries` (5), so a permanently rate-limited route returns
+`*RateLimitError` instead of retrying forever. When set to a positive value,
+the client gives up after that many retries; an explicit zero or negative value
+on a directly constructed client keeps the historical unbounded behavior.
+Every 429 honors this budget, including responses without a usable
 `retry_after` hint (for example a Cloudflare-fronted HTML 429); in that case
 the client backs off one second between attempts. `Client.BucketState(route)`
 exposes the limiter's current state for a route so callers can inspect

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/discord-go/discord.go/cache"
@@ -48,6 +50,24 @@ type Client struct {
 	sendMu      sync.Mutex
 	sendTimes   [120]time.Time
 	sendTimeIdx int
+
+	// connMu guards Conn for internal users. The exported field is kept for
+	// compatibility; internal code must use getConn/setConn/CloseConn.
+	connMu sync.RWMutex
+	// currentURL is the gateway URL of the current connection and is used
+	// when READY omits resume_gateway_url.
+	currentURL string
+
+	// sessionMu guards the Session pointer. The exported field is kept for
+	// compatibility; internal code uses getSession/ensureSession.
+	sessionMu sync.RWMutex
+
+	// sessionEstablished records that READY or RESUMED was observed on the
+	// current connection. Start uses it to reset reconnect backoff.
+	sessionEstablished atomic.Bool
+
+	// sleepFn overrides the reconnect delay in tests.
+	sleepFn func(ctx context.Context, d time.Duration) error
 }
 
 // SetToken sets the bot token used for gateway identification. The token
@@ -63,6 +83,7 @@ func NewClient(conn Connection, dispatcher *Dispatcher) *Client {
 	return &Client{
 		Conn:       newSynchronizedConnection(conn),
 		Dispatcher: dispatcher,
+		Session:    NewSession(),
 		Cache:      cache.NewMemoryCache(),
 	}
 }
@@ -91,30 +112,171 @@ func (c *synchronizedConnection) Close() error {
 	return c.conn.Close()
 }
 
+// getConn returns the current connection.
+func (c *Client) getConn() Connection {
+	c.connMu.RLock()
+	defer c.connMu.RUnlock()
+	return c.Conn
+}
+
+// setConn replaces the current connection with a synchronized wrapper.
+func (c *Client) setConn(conn Connection) {
+	wrapped := newSynchronizedConnection(conn)
+	c.connMu.Lock()
+	c.Conn = wrapped
+	c.connMu.Unlock()
+}
+
+// CloseConn closes the current connection and clears the Client's Conn field.
+// It is safe to call concurrently with Send and with Start's reconnect loop;
+// calling it when no connection is installed returns nil.
+func (c *Client) CloseConn() error {
+	c.connMu.Lock()
+	conn := c.Conn
+	c.Conn = nil
+	c.connMu.Unlock()
+	if conn == nil {
+		return nil
+	}
+	return conn.Close()
+}
+
+// getSession returns the current Session pointer, which may be nil.
+func (c *Client) getSession() *Session {
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	return c.Session
+}
+
+// ensureSession returns the current Session, creating one lazily if needed.
+func (c *Client) ensureSession() *Session {
+	c.sessionMu.RLock()
+	session := c.Session
+	c.sessionMu.RUnlock()
+	if session != nil {
+		return session
+	}
+
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if c.Session == nil {
+		c.Session = NewSession()
+	}
+	return c.Session
+}
+
+// sleepContext waits for delay or until ctx is cancelled.
+func (c *Client) sleepContext(ctx context.Context, delay time.Duration) error {
+	if c.sleepFn != nil {
+		return c.sleepFn(ctx, delay)
+	}
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// reconnectURL returns the URL that should be used for the next connection
+// attempt. An invalidated session is reset so the next connection identifies
+// again; otherwise a resumable session uses its resume URL.
+func (c *Client) reconnectURL(err error) string {
+	session := c.getSession()
+	if errors.Is(err, ErrInvalidSession) {
+		if session != nil {
+			session.Reset()
+		}
+		return c.GatewayURL
+	}
+	if session != nil && session.CanResume() {
+		if resumeURL := session.ResumeURL(); resumeURL != "" {
+			return normalizeResumeURL(resumeURL, c.GatewayURL, c.Compressed)
+		}
+	}
+	return c.GatewayURL
+}
+
+// normalizeResumeURL turns Discord's bare resume_gateway_url into a usable
+// WebSocket URL. Discord requires the resumed connection to use the same
+// version and encoding as the original connection, so missing query parameters
+// are copied from the initial gateway URL; v=10 and encoding=json are used when
+// no base parameters are available. Compression is preserved or appended when
+// the client uses it.
+func normalizeResumeURL(resumeURL, baseURL string, compressed bool) string {
+	if resumeURL == "" {
+		return ""
+	}
+	parsed, err := url.Parse(resumeURL)
+	if err != nil {
+		return resumeURL
+	}
+	if parsed.Path == "" {
+		parsed.Path = "/"
+	}
+	query := parsed.Query()
+	if base, err := url.Parse(baseURL); err == nil {
+		for key, values := range base.Query() {
+			if !query.Has(key) {
+				query[key] = values
+			}
+		}
+	}
+	if !query.Has("v") {
+		query.Set("v", "10")
+	}
+	if !query.Has("encoding") {
+		query.Set("encoding", "json")
+	}
+	if compressed && !query.Has("compress") {
+		query.Set("compress", "zlib-stream")
+	}
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
 // Start starts reading from the connection and dispatches events.
+//
+// Start reconnects automatically after recoverable connection errors. The
+// reconnect backoff only resets after READY or RESUMED is observed on a
+// connection. ErrFatalClose and ErrIdentifyRateLimit are terminal: Start
+// closes the connection and returns the error to the caller instead of
+// retrying. When the identify rate limit is reached, callers must wait for
+// Discord's session_start_limit reset_after before identifying again.
 func (c *Client) Start(ctx context.Context) error {
+	if c.currentURL == "" {
+		c.currentURL = c.GatewayURL
+	}
 	var attempt int
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
+		c.sessionEstablished.Store(false)
 		err := c.readLoop(ctx)
 
-		if err == context.Canceled || err == context.DeadlineExceeded {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
 
-		if errors.Is(err, ErrFatalClose) {
+		if errors.Is(err, ErrFatalClose) || errors.Is(err, ErrIdentifyRateLimit) {
+			_ = c.CloseConn()
 			return err
 		}
 
-		// Close existing connection if any
-		if c.Conn != nil {
-			_ = c.Conn.Close()
+		// Only a connection that reached READY or RESUMED resets the backoff.
+		if c.sessionEstablished.Swap(false) {
+			attempt = 0
 		}
+
+		// Close the existing connection before waiting to reconnect.
+		_ = c.CloseConn()
 
 		if c.ConnFactory == nil {
 			return err
@@ -124,31 +286,35 @@ func (c *Client) Start(ctx context.Context) error {
 		delay := backoff.Calculate(attempt, time.Second, 30*time.Second)
 		attempt++
 
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
+		if waitErr := c.sleepContext(ctx, delay); waitErr != nil {
+			return waitErr
 		}
 
 		// Reconnect
-		url := c.GatewayURL
-		if c.Session != nil && c.Session.CanResume() && !errors.Is(err, ErrInvalidSession) {
-			url = c.Session.ResumeURL()
-		} else if errors.Is(err, ErrInvalidSession) && c.Session != nil {
-			c.Session.Reset()
-		}
+		url := c.reconnectURL(err)
 
-		if c.ConnFactory != nil {
+		for {
 			conn, connErr := c.ConnFactory(url)
-			if connErr != nil {
-				continue
+			if connErr == nil && conn == nil {
+				connErr = errors.New("gateway: connection factory returned a nil connection")
 			}
-			c.Conn = newSynchronizedConnection(conn)
-			c.compression = nil
+			if connErr == nil {
+				c.currentURL = url
+				c.setConn(conn)
+				c.compression = nil
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// Creating a connection is itself a retryable attempt; keep
+			// backing off without reading from the closed connection.
+			delay = backoff.Calculate(attempt, time.Second, 30*time.Second)
+			attempt++
+			if waitErr := c.sleepContext(ctx, delay); waitErr != nil {
+				return waitErr
+			}
 		}
-
-		// Reset attempt on successful reconnect start
-		attempt = 0
 	}
 }
 
@@ -250,7 +416,7 @@ func (c *Client) Send(ctx context.Context, payload GatewayPayload) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if c.Conn == nil {
+	if c.getConn() == nil {
 		return errors.New("gateway: connection is nil")
 	}
 	b, err := json.Marshal(payload)
@@ -283,5 +449,9 @@ func (c *Client) Send(ctx context.Context, payload GatewayPayload) error {
 		}
 	}
 
-	return c.Conn.Write(b)
+	conn := c.getConn()
+	if conn == nil {
+		return errors.New("gateway: connection is nil")
+	}
+	return conn.Write(b)
 }

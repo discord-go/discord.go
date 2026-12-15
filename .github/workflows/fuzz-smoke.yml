@@ -1,0 +1,52 @@
+name: Fuzz smoke
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  fuzz:
+    name: ${{ matrix.module }} ${{ matrix.package }} ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Root module
+          - { module: '.', package: './ratelimit', target: FuzzMajorResourceCompatibility }
+          - { module: '.', package: './ratelimit/redislimiter', target: FuzzMajorResourceCompatibility }
+          - { module: '.', package: './snowflake', target: FuzzIDsDecodeCompatibility }
+          - { module: '.', package: './voice', target: FuzzParseRTPHeader }
+          # dave-go module
+          - { module: 'dave-go', package: './frame', target: FuzzULEB128MatchesUint32 }
+          - { module: 'dave-go', package: './frame', target: FuzzParseAndDecryptFrame }
+          - { module: 'dave-go', package: './frame', target: FuzzEncryptDecryptFrame }
+          # dave-go/mls-go module
+          - { module: 'dave-go/mls-go', package: './ciphersuite', target: FuzzAEAD }
+          - { module: 'dave-go/mls-go', package: './ciphersuite', target: FuzzHKDF }
+          - { module: 'dave-go/mls-go', package: './ciphersuite', target: FuzzSecret }
+          - { module: 'dave-go/mls-go', package: './group', target: FuzzProcessReceivedCommit }
+          - { module: 'dave-go/mls-go', package: './group', target: FuzzJoinFromWelcome }
+          - { module: 'dave-go/mls-go', package: './group', target: FuzzUnmarshalGroupState }
+          - { module: 'dave-go/mls-go', package: './treesync', target: FuzzUnmarshalRatchetTree }
+          - { module: 'dave-go/mls-go', package: './framing', target: FuzzUnmarshalPrivateMessage }
+          - { module: 'dave-go/mls-go', package: './framing', target: FuzzUnmarshalPublicMessage }
+          - { module: 'dave-go/mls-go', package: './framing', target: FuzzUnmarshalAuthenticatedContent }
+          - { module: 'dave-go/mls-go', package: './framing', target: FuzzUnmarshalMLSMessage }
+          - { module: 'dave-go/mls-go', package: './messages', target: FuzzUnmarshalMLSMessage }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.22.0'
+      - name: Run bounded fuzz target
+        working-directory: ${{ matrix.module }}
+        run: go test -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime=15s '${{ matrix.package }}'

@@ -22,11 +22,44 @@ import (
 var (
 	ErrAlreadyPlaying = errors.New("voiceplayer: player is already active")
 	ErrNotPlaying     = errors.New("voiceplayer: player is not active")
+	// ErrTeardownTimeout is returned by Wait when Source.Close or the final
+	// Sender.SetSpeaking call did not return within teardownTimeout.
+	ErrTeardownTimeout = errors.New("voiceplayer: playback teardown timed out")
 )
 
 // FrameInterval is the wall-clock interval for Discord's standard 20ms Opus
 // packet cadence. It matches voice.Client's RTP timestamp increment.
 const FrameInterval = 20 * time.Millisecond
+
+var (
+	// teardownTimeout bounds how long playback waits for Source.Close and the
+	// final Sender.SetSpeaking(0) after the playback loop stops. It is a
+	// variable so tests can shorten it.
+	teardownTimeout = 2 * time.Second
+	// stopTimeout bounds how long the default Stop waits for the playback
+	// worker to finish. Use StopContext for a caller-chosen deadline.
+	stopTimeout = 5 * time.Second
+)
+
+// frameTicker is the pacing clock used by the player. It is an interface so
+// tests can replace newFrameTicker with a deterministic fake.
+type frameTicker interface {
+	C() <-chan time.Time
+	Stop()
+}
+
+type realFrameTicker struct {
+	t *time.Ticker
+}
+
+func (t realFrameTicker) C() <-chan time.Time { return t.t.C }
+func (t realFrameTicker) Stop()               { t.t.Stop() }
+
+// newFrameTicker constructs the pacing ticker. It is a variable so tests can
+// drive pacing deterministically instead of sleeping on the wall clock.
+var newFrameTicker = func(d time.Duration) frameTicker {
+	return realFrameTicker{t: time.NewTicker(d)}
+}
 
 // Sender is the subset of a voice client needed to play audio.
 type Sender interface {
@@ -35,7 +68,9 @@ type Sender interface {
 }
 
 // Source returns one Opus packet at a time. Implementations must return when
-// ctx is canceled so Stop can release a blocked source read.
+// ctx is canceled so Stop can release a blocked source read. Close is called
+// after the playback loop stops; a Close that blocks is bounded by
+// teardownTimeout (and StopContext's deadline).
 type Source interface {
 	ReadFrame(ctx context.Context) ([]byte, error)
 	Close() error
@@ -74,8 +109,9 @@ type Player struct {
 }
 
 type playback struct {
-	done chan struct{}
-	err  error
+	done     chan struct{}
+	err      error
+	finished bool // guarded by Player.mu
 }
 
 // New creates a player that uses Discord's standard 20ms Opus packet cadence.
@@ -111,7 +147,7 @@ func (p *Player) Play(ctx context.Context, source Source) error {
 	p.run = run
 	p.state = Playing
 	p.notifyLocked()
-	go p.playRun(playCtx, source, run)
+	go p.playRun(playCtx, source, run, cancel)
 	return nil
 }
 
@@ -141,18 +177,59 @@ func (p *Player) Resume() error {
 	return nil
 }
 
-// Stop cancels playback and waits for the source and worker to exit.
+// Stop cancels playback and waits, up to stopTimeout, for the source and
+// worker to exit. It is bounded even if Source.Close or Sender blocks: with
+// the default timeouts the worker gives up on teardown after teardownTimeout
+// and Stop returns nil; if the worker is still stuck in playback after
+// stopTimeout, Stop abandons the run and returns an error. Use StopContext to
+// choose the deadline explicitly.
 func (p *Player) Stop() error {
+	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+	defer cancel()
+	if err := p.StopContext(ctx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("voiceplayer: stop timed out: %w", err)
+		}
+		return err
+	}
+	return nil
+}
+
+// StopContext cancels playback and waits for the playback worker to finish or
+// for ctx to be done. If ctx is done first, the run is marked finished so
+// State becomes Idle and Wait returns ctx.Err(), even if a misbehaving source
+// or sender is still blocked in a call; that call is left to return on its
+// own. StopContext returns nil when playback stopped (or was already idle) and
+// ctx.Err() when the caller's deadline won the race.
+func (p *Player) StopContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	p.mu.Lock()
 	if p.state == Idle {
 		p.mu.Unlock()
 		return nil
 	}
-	cancel, done := p.cancel, p.run.done
+	cancel, run := p.cancel, p.run
 	p.mu.Unlock()
-	cancel()
-	<-done
-	return nil
+	if cancel != nil {
+		cancel()
+	}
+	if run == nil {
+		return nil
+	}
+	select {
+	case <-run.done:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-run.done:
+			return nil
+		default:
+		}
+		p.abandonRun(run, ctx.Err())
+		return ctx.Err()
+	}
 }
 
 // Wait blocks until the current playback ends and returns its error. It
@@ -176,37 +253,54 @@ func (p *Player) State() State {
 	return p.state
 }
 
-func (p *Player) playRun(ctx context.Context, source Source, run *playback) {
+func (p *Player) playRun(ctx context.Context, source Source, run *playback, cancel context.CancelFunc) {
 	err := p.play(ctx, source)
-	closeErr := source.Close()
+	cancel()
+	cleanupErr := p.teardown(source)
 	if err == nil {
-		err = closeErr
+		err = cleanupErr
 	}
+	p.finishRun(run, err)
+}
 
-	p.mu.Lock()
-	cancel := p.cancel
-	p.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if speakingErr := p.sender.SetSpeaking(0); err == nil {
-		err = speakingErr
-	}
+// teardown closes the source and clears speaking without letting a blocked
+// Close or SetSpeaking hold the player forever. Both calls run independently
+// so one blocking call does not prevent the other; any call still running
+// after teardownTimeout is abandoned (the goroutine finishes on its own).
+func (p *Player) teardown(source Source) error {
+	closeCh := make(chan error, 1)
+	speakCh := make(chan error, 1)
+	go func() { closeCh <- source.Close() }()
+	go func() { speakCh <- p.sender.SetSpeaking(0) }()
 
-	p.mu.Lock()
-	run.err = err
-	p.state = Idle
-	p.cancel = nil
-	p.notifyLocked()
-	close(run.done)
-	p.mu.Unlock()
+	timer := time.NewTimer(teardownTimeout)
+	defer timer.Stop()
+
+	var closeErr, speakErr error
+	closeDone, speakDone := false, false
+	for !closeDone || !speakDone {
+		select {
+		case closeErr = <-closeCh:
+			closeDone = true
+			closeCh = nil
+		case speakErr = <-speakCh:
+			speakDone = true
+			speakCh = nil
+		case <-timer.C:
+			return ErrTeardownTimeout
+		}
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return speakErr
 }
 
 func (p *Player) play(ctx context.Context, source Source) error {
 	if err := p.sender.SetSpeaking(voice.Microphone); err != nil {
 		return err
 	}
-	ticker := time.NewTicker(FrameInterval)
+	ticker := newFrameTicker(FrameInterval)
 	defer ticker.Stop()
 	for {
 		if err := p.waitUntilPlaying(ctx); err != nil {
@@ -228,7 +322,7 @@ func (p *Player) play(ctx context.Context, source Source) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-ticker.C():
 		}
 		if err := p.waitUntilPlaying(ctx); err != nil {
 			return err
@@ -237,6 +331,37 @@ func (p *Player) play(ctx context.Context, source Source) error {
 			return err
 		}
 	}
+}
+
+func (p *Player) finishRun(run *playback, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.run != run || run.finished {
+		return
+	}
+	run.err = err
+	run.finished = true
+	p.state = Idle
+	p.cancel = nil
+	p.notifyLocked()
+	close(run.done)
+}
+
+// abandonRun marks a run finished without waiting for its worker. The worker
+// still closes its source when it eventually unblocks, but its finishRun call
+// becomes a no-op because run.finished is set here.
+func (p *Player) abandonRun(run *playback, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.run != run || run.finished {
+		return
+	}
+	run.err = err
+	run.finished = true
+	p.state = Idle
+	p.cancel = nil
+	p.notifyLocked()
+	close(run.done)
 }
 
 func (p *Player) waitUntilPlaying(ctx context.Context) error {

@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"sync"
@@ -217,23 +218,14 @@ func Cooldown(duration time.Duration) Middleware {
 	if duration <= 0 {
 		return func(next CommandHandler) CommandHandler { return next }
 	}
-	var mu sync.Mutex
-	lastUsed := make(map[string]time.Time)
+	tracker := newCooldownTracker(duration)
 	return func(next CommandHandler) CommandHandler {
 		return func(ctx *InteractionContext) {
-			key := cooldownKey(ctx)
-			now := time.Now()
-			mu.Lock()
-			last, exists := lastUsed[key]
-			if !exists || now.Sub(last) >= duration {
-				lastUsed[key] = now
-				mu.Unlock()
-				next(ctx)
+			if allowed, remaining := tracker.allow(cooldownKey(ctx), time.Now()); !allowed {
+				replyEphemeral(ctx, fmt.Sprintf("Please wait %s before using this command again.", remaining.Round(time.Second)))
 				return
 			}
-			remaining := duration - now.Sub(last)
-			mu.Unlock()
-			replyEphemeral(ctx, fmt.Sprintf("Please wait %s before using this command again.", remaining.Round(time.Second)))
+			next(ctx)
 		}
 	}
 }
@@ -243,29 +235,86 @@ func PrefixCooldown(duration time.Duration) PrefixMiddleware {
 	if duration <= 0 {
 		return func(next PrefixHandler) PrefixHandler { return next }
 	}
-	var mu sync.Mutex
-	lastUsed := make(map[string]time.Time)
+	tracker := newCooldownTracker(duration)
 	return func(next PrefixHandler) PrefixHandler {
 		return func(ctx *MessageContext, args []string) {
-			userID := snowflake.ID(0)
-			if ctx.Author != nil {
-				userID = ctx.Author.ID
-			}
-			key := userID.String() + ":" + ctx.GuildID.String() + ":" + ctx.Content
-			now := time.Now()
-			mu.Lock()
-			last, exists := lastUsed[key]
-			if !exists || now.Sub(last) >= duration {
-				lastUsed[key] = now
-				mu.Unlock()
-				next(ctx, args)
+			if allowed, remaining := tracker.allow(prefixCooldownKey(ctx), time.Now()); !allowed {
+				_, _ = ctx.Reply(fmt.Sprintf("Please wait %s before using this command again.", remaining.Round(time.Second)))
 				return
 			}
-			remaining := duration - now.Sub(last)
-			mu.Unlock()
-			_, _ = ctx.Reply(fmt.Sprintf("Please wait %s before using this command again.", remaining.Round(time.Second)))
+			next(ctx, args)
 		}
 	}
+}
+
+const maxCooldownEntries = 4096
+
+// cooldownTracker records the last use of each cooldown key. Its map is
+// bounded: expired entries are pruned first and, if it is still at the limit,
+// the oldest entries are evicted so a long-lived bot cannot grow it forever.
+type cooldownTracker struct {
+	mu         sync.Mutex
+	duration   time.Duration
+	lastUsed   map[string]time.Time
+	maxEntries int
+}
+
+func newCooldownTracker(duration time.Duration) *cooldownTracker {
+	return &cooldownTracker{
+		duration:   duration,
+		lastUsed:   make(map[string]time.Time),
+		maxEntries: maxCooldownEntries,
+	}
+}
+
+// allow reports whether key is outside its cooldown. When allowed it records
+// now as the key's last use. remaining is how long the caller must wait when
+// not allowed.
+func (t *cooldownTracker) allow(key string, now time.Time) (allowed bool, remaining time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if last, exists := t.lastUsed[key]; exists {
+		if elapsed := now.Sub(last); elapsed < t.duration {
+			return false, t.duration - elapsed
+		}
+	}
+	t.lastUsed[key] = now
+	if len(t.lastUsed) > t.maxEntries {
+		t.prune(now)
+	}
+	return true, 0
+}
+
+func (t *cooldownTracker) prune(now time.Time) {
+	for key, last := range t.lastUsed {
+		if now.Sub(last) >= t.duration {
+			delete(t.lastUsed, key)
+		}
+	}
+	for len(t.lastUsed) > t.maxEntries {
+		oldestKey := ""
+		var oldest time.Time
+		first := true
+		for key, last := range t.lastUsed {
+			if first || last.Before(oldest) {
+				oldestKey, oldest, first = key, last, false
+			}
+		}
+		if first {
+			return
+		}
+		delete(t.lastUsed, oldestKey)
+	}
+}
+
+// prefixCooldownKey hashes the full message content so the cooldown map does
+// not retain arbitrarily large message bodies.
+func prefixCooldownKey(ctx *MessageContext) string {
+	userID := snowflake.ID(0)
+	if ctx.Author != nil {
+		userID = ctx.Author.ID
+	}
+	return userID.String() + ":" + ctx.GuildID.String() + ":" + fmt.Sprintf("%x", sha256.Sum256([]byte(ctx.Content)))
 }
 
 func cooldownKey(ctx *InteractionContext) string {

@@ -175,6 +175,106 @@ func TestRetrySend_HonorsClose(t *testing.T) {
 	}
 }
 
+// TestRetrySend_ReleasesLockDuringBackoff proves that a retry sleep no longer
+// holds s.mu: Encrypt and Decrypt (which take the same lock) must complete
+// while retrySend is waiting between attempts, instead of stalling for the
+// whole "shard is not ready" backoff window.
+func TestRetrySend_ReleasesLockDuringBackoff(t *testing.T) {
+	origDelay, origMax := retryDelay, retryMaxDelay
+	retryDelay = time.Second
+	retryMaxDelay = 5 * time.Second
+	defer func() {
+		retryDelay = origDelay
+		retryMaxDelay = origMax
+	}()
+
+	s := newTransitionTestSession(t)
+	firstAttempt := make(chan struct{})
+	retryDone := make(chan error, 1)
+
+	go func() {
+		// retrySend requires s.mu to be held by its caller.
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		retryDone <- s.retrySend(func() error {
+			select {
+			case <-firstAttempt:
+			default:
+				close(firstAttempt)
+			}
+
+			return errors.New("shard is not ready")
+		})
+	}()
+
+	select {
+	case <-firstAttempt:
+	case <-time.After(time.Second):
+		t.Fatal("retrySend never attempted the first send")
+	}
+
+	plaintext := []byte{0x10, 0x20, 0x30, 0x40}
+	encrypted := make([]byte, s.MaxEncryptedFrameSize(len(plaintext)))
+	encDone := make(chan error, 1)
+	go func() {
+		_, err := s.Encrypt(1, plaintext, encrypted)
+		encDone <- err
+	}()
+	select {
+	case err := <-encDone:
+		if err != nil {
+			t.Fatalf("Encrypt during retry sleep: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Encrypt blocked while retrySend was sleeping (s.mu still held)")
+	}
+
+	decDone := make(chan error, 1)
+	go func() {
+		// Silence is always allowed through, and Decrypt still takes s.mu.
+		_, err := s.Decrypt("user-1", []byte{0xF8, 0xFF, 0xFE}, make([]byte, 64))
+		decDone <- err
+	}()
+	select {
+	case err := <-decDone:
+		if err != nil {
+			t.Fatalf("Decrypt during retry sleep: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Decrypt blocked while retrySend was sleeping (s.mu still held)")
+	}
+
+	// Interrupt the remaining backoff instead of waiting out the full schedule.
+	_ = s.Close()
+	select {
+	case err := <-retryDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("retrySend error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retrySend did not exit after Close")
+	}
+}
+
+func TestRetrySendWithGuardAbortsOnStateChange(t *testing.T) {
+	s := newTestSession()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	calls := 0
+	err := s.retrySendWithGuard(func() error {
+		calls++
+
+		return errors.New("shard is not ready")
+	}, func() bool { return false })
+	if !errors.Is(err, errRetrySuperseded) {
+		t.Fatalf("expected errRetrySuperseded, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 call before guard aborted the retry, got %d", calls)
+	}
+}
+
 // TestRetrySend_ExponentialBackoff verifies the per-attempt delay doubles
 // up to the cap. With retryDelay=50ms and retryMaxDelay=200ms, the
 // expected schedule is [50, 100, 200, 200, 200]ms = 750ms minimum for

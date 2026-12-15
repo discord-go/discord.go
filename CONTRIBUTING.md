@@ -30,10 +30,23 @@ documentation, examples, or test coverage without weakening existing behavior.
 Run the following before submitting a pull request:
 
 ```bash
-gofmt -w path/to/changed/files.go
+test -z "$(gofmt -l $(git ls-files '*.go'))"
+
+go test ./...
+go test -race ./...
+go vet ./...
 ```
 
-If a nested example module changes, run its tests from that module directory too.
+Run `go test ./...` and `go vet ./...` in each nested module that you change:
+
+```bash
+for module in dave-go dave-go/mls-go dave-go/godave; do
+  (cd "$module" && go test ./... && go vet ./...)
+done
+```
+
+If a nested example or template module changes, run its tests from that module
+directory too.
 
 ## Pull Requests
 

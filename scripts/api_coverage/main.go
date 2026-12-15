@@ -1,5 +1,5 @@
 // Command api_coverage reports REST method/path operations that lack a
-// matching statically discoverable request in the rest package.
+// matching statically discoverable request in the rest or oauth2 packages.
 package main
 
 import (
@@ -124,25 +124,65 @@ func staticMethod(expr ast.Expr) string {
 	return ""
 }
 
-func restOperations(restDir string) (map[operation]struct{}, error) {
-	requestHelpers := map[string]bool{
-		"Request":                       true,
-		"RequestNoAuth":                 true,
-		"RequestMultipart":              true,
-		"RequestMultipartNoAuth":        true,
-		"RequestMultipartFormNamedFile": true,
-		"request":                       true,
-		"requestMultipart":              true,
-		"requestMultipartForm":          true,
-		"requestRaw":                    true,
-		"requestWithDecoder":            true,
+// requestCall describes a function or method that issues an HTTP request.
+// methodArg and pathArg are zero-based indexes into its argument list.
+type requestCall struct {
+	name             string
+	methodArg        int
+	pathArg          int
+	allowAbsoluteURL bool
+}
+
+var restRequestCalls = []requestCall{
+	{name: "Request", methodArg: 1, pathArg: 2},
+	{name: "RequestNoAuth", methodArg: 1, pathArg: 2},
+	{name: "RequestMultipart", methodArg: 1, pathArg: 2},
+	{name: "RequestMultipartNoAuth", methodArg: 1, pathArg: 2},
+	{name: "RequestMultipartFormNamedFile", methodArg: 1, pathArg: 2},
+	{name: "request", methodArg: 1, pathArg: 2},
+	{name: "requestMultipart", methodArg: 1, pathArg: 2},
+	{name: "requestMultipartForm", methodArg: 1, pathArg: 2},
+	{name: "requestRaw", methodArg: 1, pathArg: 2},
+	{name: "requestWithDecoder", methodArg: 1, pathArg: 2},
+}
+
+// oauth2 routes are constructed as full Discord API URLs, sometimes through
+// package-level URL constants, and bearerRequest takes the method and endpoint
+// at different argument positions than the rest helpers.
+var oauth2RequestCalls = []requestCall{
+	{name: "bearerRequest", methodArg: 2, pathArg: 3, allowAbsoluteURL: true},
+	{name: "NewRequestWithContext", methodArg: 1, pathArg: 2, allowAbsoluteURL: true},
+	{name: "NewRequest", methodArg: 1, pathArg: 2, allowAbsoluteURL: true},
+}
+
+// apiURLPath converts a full Discord API URL into the API-relative path used
+// by the OpenAPI specification. Non-API URLs, such as the OAuth2 authorization
+// page, are not REST operations.
+func apiURLPath(raw string) (string, bool) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", false
 	}
-	files, err := filepath.Glob(filepath.Join(restDir, "*.go"))
+	path := parsed.Path
+	switch {
+	case path == "/api" || path == "/api/" || path == "/api/v10" || path == "/api/v10/":
+		return "/", true
+	case strings.HasPrefix(path, "/api/v10/"):
+		return strings.TrimPrefix(path, "/api/v10"), true
+	case strings.HasPrefix(path, "/api/"):
+		return strings.TrimPrefix(path, "/api"), true
+	default:
+		return "", false
+	}
+}
+
+func scanOperations(dir string, calls []requestCall) (map[operation]struct{}, error) {
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
 	if err != nil {
 		return nil, err
 	}
 	fset := token.NewFileSet()
-	operations := make(map[operation]struct{})
+	parsed := make([]*ast.File, 0, len(files))
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -151,12 +191,44 @@ func restOperations(restDir string) (map[operation]struct{}, error) {
 		if err != nil {
 			return nil, err
 		}
+		parsed = append(parsed, file)
+	}
+
+	// Package-level string constants hold API base URLs in the oauth2 package.
+	constants := make(map[string]string)
+	for _, file := range parsed {
+		for _, declaration := range file.Decls {
+			general, ok := declaration.(*ast.GenDecl)
+			if !ok || general.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range general.Specs {
+				valueSpec, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range valueSpec.Names {
+					if i < len(valueSpec.Values) {
+						if value, ok := staticString(valueSpec.Values[i], constants); ok {
+							constants[name.Name] = value
+						}
+					}
+				}
+			}
+		}
+	}
+
+	operations := make(map[operation]struct{})
+	for _, file := range parsed {
 		for _, declaration := range file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
 			if !ok || function.Body == nil {
 				continue
 			}
-			variables := make(map[string]string)
+			variables := make(map[string]string, len(constants))
+			for name, value := range constants {
+				variables[name] = value
+			}
 			// Function parameters are route placeholders. Without this, a
 			// helper such as DeleteInvite(code string) is reported as missing
 			// even though it builds "/invites/" + code.
@@ -193,21 +265,46 @@ func restOperations(restDir string) (map[operation]struct{}, error) {
 					}
 				case *ast.CallExpr:
 					selector, ok := statement.Fun.(*ast.SelectorExpr)
-					if !ok || !requestHelpers[selector.Sel.Name] || len(statement.Args) < 3 {
+					if !ok {
 						return true
 					}
-					method := staticMethod(statement.Args[1])
-					path, ok := staticString(statement.Args[2], variables)
-					if method == "" || !ok || !strings.HasPrefix(path, "/") {
-						return true
+					for _, call := range calls {
+						if selector.Sel.Name != call.name {
+							continue
+						}
+						if call.methodArg >= len(statement.Args) || call.pathArg >= len(statement.Args) {
+							continue
+						}
+						method := staticMethod(statement.Args[call.methodArg])
+						path, ok := staticString(statement.Args[call.pathArg], variables)
+						if method == "" || !ok {
+							continue
+						}
+						if !strings.HasPrefix(path, "/") {
+							if !call.allowAbsoluteURL {
+								continue
+							}
+							path, ok = apiURLPath(path)
+							if !ok {
+								continue
+							}
+						}
+						operations[operation{method: method, path: normalizePath(path)}] = struct{}{}
 					}
-					operations[operation{method: method, path: normalizePath(path)}] = struct{}{}
 				}
 				return true
 			})
 		}
 	}
 	return operations, nil
+}
+
+func restOperations(restDir string) (map[operation]struct{}, error) {
+	return scanOperations(restDir, restRequestCalls)
+}
+
+func oauth2Operations(oauth2Dir string) (map[operation]struct{}, error) {
+	return scanOperations(oauth2Dir, oauth2RequestCalls)
 }
 
 func exportedStructs(root string) (map[string]struct{}, error) {
@@ -330,6 +427,13 @@ func run() error {
 	implemented, err := restOperations(filepath.Join(*root, "rest"))
 	if err != nil {
 		return err
+	}
+	oauth2Implemented, err := oauth2Operations(filepath.Join(*root, "oauth2"))
+	if err != nil {
+		return err
+	}
+	for operation := range oauth2Implemented {
+		implemented[operation] = struct{}{}
 	}
 	missing := make([]operation, 0)
 	for operation := range all {

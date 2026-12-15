@@ -193,8 +193,8 @@ func (b *Bot) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	if client != nil && client.Conn != nil {
-		_ = client.Conn.Close()
+	if client != nil {
+		_ = client.CloseConn()
 	}
 	if manager != nil {
 		if err := manager.Shutdown(ctx); err != nil && !errors.Is(err, context.Canceled) {

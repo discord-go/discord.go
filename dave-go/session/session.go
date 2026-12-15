@@ -591,8 +591,10 @@ func (s *Session) OnDavePrepareTransition(transitionID uint16, protocolVersion u
 	if protocolVersion == 0 && s.callbacks != nil {
 		s.logger.Debug("downgrade to v0: sending ready_for_transition",
 			"transition_id", transitionID)
-		if err := s.retrySend(func() error {
+		if err := s.retrySendWithGuard(func() error {
 			return s.callbacks.SendReadyForTransition(transitionID)
+		}, func() bool {
+			return s.pendingTransitionID == transitionID && s.protocolVersion == 0
 		}); err != nil {
 			s.logger.Error("failed to send ready_for_transition",
 				"transition_id", transitionID, "error", err)
@@ -827,7 +829,9 @@ func (s *Session) OnDaveMLSPrepareCommitTransition(transitionID uint16, commitMe
 	// transition_id 0 is executed immediately and is not acknowledged; only send
 	// ready_for_transition for real (non-initial) transitions (matches golibdave).
 	if transitionID != 0 && s.callbacks != nil {
-		if err := s.retrySend(func() error { return s.callbacks.SendReadyForTransition(transitionID) }); err != nil {
+		if err := s.retrySendWithGuard(func() error { return s.callbacks.SendReadyForTransition(transitionID) }, func() bool {
+			return s.pendingTransitionID == transitionID && s.pendingEpoch != nil
+		}); err != nil {
 			s.logger.Error("failed to send ready for transition", "transition_id", transitionID, "error", err)
 		}
 	}
@@ -897,7 +901,9 @@ func (s *Session) OnDaveMLSWelcome(transitionID uint16, welcomeMessage []byte) {
 	// transition_id 0 is executed immediately and is not acknowledged; only send
 	// ready_for_transition for real (non-initial) transitions (matches golibdave).
 	if transitionID != 0 && s.callbacks != nil {
-		if err := s.retrySend(func() error { return s.callbacks.SendReadyForTransition(transitionID) }); err != nil {
+		if err := s.retrySendWithGuard(func() error { return s.callbacks.SendReadyForTransition(transitionID) }, func() bool {
+			return s.pendingTransitionID == transitionID && s.pendingEpoch != nil
+		}); err != nil {
 			s.logger.Error("failed to send ready for transition", "transition_id", transitionID, "error", err)
 		}
 	}
