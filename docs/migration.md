@@ -223,3 +223,36 @@ the old ceiling.
 - Audit log actions `VOICE_CHANNEL_STATUS_UPDATE` (192) and
   `VOICE_CHANNEL_STATUS_DELETE` (193), with `OptionalAuditEntryInfo.Status`.
 - `channels.Channel.AppPermissions` on interaction `resolved` channels.
+
+## Upgrading to v0.20.0-skill
+
+### Bounded REST retries and idempotent HTTP retries
+
+- `rest.New` now initializes `Client.MaxRetries` to `rest.DefaultMaxRetries`
+  (`5`) and `Client.MaxFileSize` to `rest.DefaultMaxFileSize` (`20 MiB`) so
+  permanently rate-limited routes return `*rest.RateLimitError` instead of
+  looping indefinitely. Struct literals (`&rest.Client{}`) keep `MaxRetries == 0`
+  (unbounded).
+- `http.DefaultRetrier` no longer retries HTTP `429` responses (rate-limit
+  waiting belongs exclusively to `rest`) and skips non-idempotent methods such
+  as `POST`/`PATCH`/`DELETE` unless an `Idempotency-Key` or `X-Idempotency-Key`
+  header is present or `http.Client.RetryNonIdempotent` is enabled.
+
+### Gateway resume and identify rate limits
+
+- `gateway.Client` now updates `Session` on `READY` directly inside its read
+  loop, so standalone `gateway.Client` and sharded `ShardManager` / `client.Client`
+  instances resume on reconnect without needing `bot` facade wiring.
+- Resumable `INVALID_SESSION` dispatches surface `gateway.ErrInvalidSessionResumable`,
+  and identify rate limits honor `session_start_limit` reset timing instead of
+  spinning immediately.
+
+### New REST and OAuth2 additions
+
+- Added `GetApplication`, `UpdateApplication`, `UploadApplicationAttachment`,
+  `GetCurrentUserApplicationEntitlements`, `AddGroupDMRecipient`,
+  `RemoveGroupDMRecipient`, `ListGuildJoinRequests`, `ModifyGuildJoinRequest`,
+  `GetGuildNewMemberWelcome`, `SearchThreads`, `CreateScheduledEventException`,
+  `ModifyScheduledEventException`, `DeleteScheduledEventException`,
+  `GetScheduledEventUserCounts`, and `ListScheduledEventExceptionUsers`.
+- Added `oauth2.Client.PublicKeys` and `oauth2.Client.UserInfo`.

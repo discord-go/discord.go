@@ -11,12 +11,13 @@ or hand-write string IDs when a method exists.
 
 ### Applications And Commands
 
-`GetCurrentApplication`, `ModifyCurrentApplication`, application emoji methods,
-activity instances, role-connection metadata, SKUs, entitlements, and
-`GetGateway`/`GetGatewayBot` cover application resources. Global and guild
-command methods include create, edit, delete, list, bulk overwrite, and
-command-permission methods. `CreateCommandParams` and
-`ApplicationCommandPermission` define their payloads.
+`GetCurrentApplication`, `ModifyCurrentApplication`, `GetApplication`,
+`UpdateApplication`, `UploadApplicationAttachment`, application emoji methods,
+activity instances, role-connection metadata, SKUs, entitlements (including
+`GetCurrentUserApplicationEntitlements`), and `GetGateway`/`GetGatewayBot` cover
+application resources. Global and guild command methods include create, edit,
+delete, list, bulk overwrite, and command-permission methods. `CreateCommandParams`
+and `ApplicationCommandPermission` define their payloads.
 
 ### Channels And Messages
 
@@ -50,8 +51,11 @@ status also allow `VIEW_AUDIT_LOG`.
 ### Guilds, Members, And Roles
 
 Guild methods create, fetch, modify, leave, delete, prune, preview, widget,
-welcome screen, onboarding, vanity URL, integrations, bans, and role
-management. Member methods add, fetch, list, search, modify, remove, add or
+welcome screen, new-member welcome (`GetGuildNewMemberWelcome`), onboarding,
+join requests (`ListGuildJoinRequests`, `ModifyGuildJoinRequest`), vanity URL,
+integrations, bans, and role management. Group DM recipient helpers
+(`AddGroupDMRecipient`, `RemoveGroupDMRecipient`) live alongside channel
+operations. Member methods add, fetch, list, search, modify, remove, add or
 remove role, and voice-state operations. `AddGuildMemberRole` and
 `RemoveGuildMemberRole` are the dedicated endpoints for single-role changes
 (prefer these over `ModifyGuildMember` when adding or removing one role).
@@ -68,11 +72,11 @@ nil and are unaffected.
 
 ### Threads And Archives
 
-`StartThread`, `StartThreadWithMessage`, `ListActiveThreads`, public/private/
-joined archived-thread lists, `ListThreadMembers`, `GetThreadMember`,
-`AddThreadMember`, `RemoveThreadMember`, `JoinThread`, and `LeaveThread` cover
-thread lifecycle. Query values use `ArchivedThreadsParams` and
-`ThreadMembersParams`.
+`StartThread`, `StartThreadWithMessage`, `ListActiveThreads`, `SearchThreads`,
+public/private/joined archived-thread lists, `ListThreadMembers`,
+`GetThreadMember`, `AddThreadMember`, `RemoveThreadMember`, `JoinThread`, and
+`LeaveThread` cover thread lifecycle. Query values use `ArchivedThreadsParams`,
+`ThreadMembersParams`, and `ThreadSearchParams`.
 
 ### Webhooks And Interactions
 
@@ -85,11 +89,14 @@ URL.
 
 ### Expressions, Events, And Moderation
 
-Emoji, sticker, sticker pack, soundboard, AutoMod, scheduled-event, and stage
-instance methods cover the expression and event resources. Their parameter
-types are `CreateEmojiParams`, `ModifyEmojiParams`, `CreateStickerParams`,
-`ModifyStickerParams`, AutoMod create/modify params, scheduled-event params,
-soundboard params, and stage params.
+Emoji, sticker, sticker pack, soundboard, AutoMod, scheduled-event (including
+`CreateScheduledEventException`, `ModifyScheduledEventException`,
+`DeleteScheduledEventException`, `GetScheduledEventUserCounts`, and
+`ListScheduledEventExceptionUsers`), and stage instance methods cover the
+expression and event resources. Their parameter types are `CreateEmojiParams`,
+`ModifyEmojiParams`, `CreateStickerParams`, `ModifyStickerParams`, AutoMod
+create/modify params, scheduled-event params, soundboard params, and stage
+params.
 
 ### Monetization And Voice
 

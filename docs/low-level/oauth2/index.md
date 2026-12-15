@@ -13,7 +13,7 @@ bot token and should normally be handled by a server.
 `Config` contains `ClientID`, `ClientSecret`, `RedirectURI`, and an optional
 `*http.Client`. `New(config)` installs `http.DefaultClient` when the client is
 nil and returns `*oauth2.Client`, which embeds the config. The package constants
-are `AuthorizeURL`, `TokenURL`, and `RevokeURL`.
+are `AuthorizeURL`, `TokenURL`, `RevokeURL`, `PublicKeysURL`, and `UserInfoURL`.
 
 `AuthorizationURL` encodes client ID, response type `code`, space-separated
 scopes, optional redirect URI, and optional state. `ExchangeCode` and
@@ -89,11 +89,12 @@ interpret `ExpiresIn` into a timer.
 
 ## API Walkthrough
 
-The complete exported API is `AuthorizeURL`, `TokenURL`, `RevokeURL`, `Config`,
-`Client`, `New`, `GenerateState`, `TokenResponse`, `AuthorizationInfo`,
-`AuthorizationURL`, `ExchangeCode`, `RefreshToken`, `RevokeToken`,
-`CurrentUser`, `CurrentUserGuilds`, `CurrentApplication`, and
-`CurrentAuthorization`.
+The complete exported API is `AuthorizeURL`, `TokenURL`, `RevokeURL`,
+`PublicKeysURL`, `UserInfoURL`, `Config`, `Client`, `New`, `GenerateState`,
+`TokenResponse`, `AuthorizationInfo`, `OAuth2Key`, `OAuth2GetKeys`,
+`OAuth2GetOpenIDConnectUserInfoResponse`, `AuthorizationURL`, `ExchangeCode`,
+`RefreshToken`, `RevokeToken`, `CurrentUser`, `CurrentUserGuilds`,
+`CurrentApplication`, `CurrentAuthorization`, `PublicKeys`, and `UserInfo`.
 
 ## Examples
 

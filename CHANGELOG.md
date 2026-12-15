@@ -3,6 +3,69 @@
 All notable changes to discord.go are documented here. The format follows
 Keep a Changelog, and versions use the repository's `vX.Y.Z-<codename>` tags.
 
+## [v0.20.0-skill] - 2026-12-15
+
+[v0.20.0-skill]: https://github.com/discord-go/discord.go/compare/v0.19.4-fuzz...v0.20.0-skill
+
+### Added
+
+- Add missing REST endpoints and models:
+  - Application lookup, partial update, and attachment upload (`GetApplication`,
+    `UpdateApplication`, `UploadApplicationAttachment`, `UpdateApplicationParams`,
+    `ApplicationDescription`).
+  - Current user application entitlements (`GetCurrentUserApplicationEntitlements`,
+    `CurrentUserApplicationEntitlementsParams`).
+  - Group DM recipient management (`AddGroupDMRecipient`, `RemoveGroupDMRecipient`).
+  - Guild join requests (`ListGuildJoinRequests`, `ModifyGuildJoinRequest`,
+    `guilds.JoinRequest`, `guilds.JoinRequestListResponse`).
+  - Guild new-member welcome (`GetGuildNewMemberWelcome`, `guilds.NewMemberWelcome`).
+  - Channel thread search (`SearchThreads`, `ThreadSearchParams`, `ThreadSearchResponse`).
+  - Scheduled event exceptions, user counts, and exception users
+    (`CreateScheduledEventException`, `ModifyScheduledEventException`,
+    `DeleteScheduledEventException`, `GetScheduledEventUserCounts`,
+    `ListScheduledEventExceptionUsers`, `guilds.GuildScheduledEventException`,
+    `guilds.ScheduledEventUser`).
+- Add `oauth2.Client.PublicKeys` (`GET /oauth2/keys`) and
+  `oauth2.Client.UserInfo` (`GET /oauth2/userinfo`), with `OAuth2Key`,
+  `OAuth2GetKeys`, and `OAuth2GetOpenIDConnectUserInfoResponse`, and extend
+  `scripts/api_coverage` to scan `oauth2` routes.
+- Add scheduled fuzz-smoke CI workflow (`.github/workflows/fuzz-smoke.yml`) and
+  Go coverage reporting in CI.
+
+### Changed
+
+- Unify HTTP and REST retry handling: `rest.New` now defaults `MaxRetries` to
+  `DefaultMaxRetries` (`5`) and `MaxFileSize` to `DefaultMaxFileSize`;
+  `http.DefaultRetrier` no longer retries HTTP 429 responses or non-idempotent
+  methods by default (opt in via `Idempotency-Key`/`X-Idempotency-Key` or
+  `http.Client.RetryNonIdempotent`).
+- Update `docs/api-coverage.md` to reflect `227/250` statically matched OpenAPI
+  operations.
+
+### Fixed
+
+- Update gateway `Session` state on `READY` in the gateway read loop so sharded
+  and standalone clients resume instead of re-identifying; honor
+  `session_start_limit` and `ErrInvalidSessionResumable` in `IdentifyTracker`
+  and reconnect loops.
+- Unify voice teardown and gate sends on session state to eliminate the voice
+  reconnect/DAVE teardown race, fix `rtpsize` RTP padding stripping, and prevent
+  `voiceplayer.Stop` from hanging on a blocked source `Close`.
+- Release the `dave-go` session mutex during `retrySend` backoff sleeps and
+  guard against superseded retries (`dave-go v0.2.6`).
+- Decode CAPTCHA error details on multipart REST errors, send `File.ContentType`,
+  keep `FileFromBytes`/`FileFromPath` reusable, and enforce `MaxFileSize` while
+  streaming.
+- Respect `ctx` in `bot.Every`, dispatch collector filters asynchronously without
+  blocking the gateway read loop, fix `KeyedMutex` unlock ordering, fix
+  `FileCoordinator` stale-lock claiming, and release `ShardManager.Start` lock
+  across network I/O.
+
+### Compatibility
+
+- Go 1.22 remains the minimum. This release uses `dave-go v0.2.6`,
+  `dave-go/mls-go v0.2.4`, and `dave-go/godave v0.2.1`.
+
 ## [v0.19.4-fuzz] - 2026-12-02
 
 [v0.19.4-fuzz]: https://github.com/discord-go/discord.go/compare/v0.19.3-fuzz...v0.19.4-fuzz

@@ -16,7 +16,9 @@ documentation, examples, or test coverage without weakening existing behavior.
 
 - Add low-level protocol and REST capabilities before high-level wrappers.
 - Use typed request and response models.
-- Preserve nullable fields with pointers where omission differs from `null`.
+- Preserve nullable fields with pointers where omission differs from `null`,
+  and use double-pointer fields (`**T`) on `PATCH` parameter structs where
+  omission, `null`, and a zero/non-nil value must all be distinguished.
 - Add contract tests for HTTP method, path, query, body, headers, and decoding.
 - Use contexts for all network and collector operations.
 - Keep public names consistent with the existing package architecture.
@@ -27,26 +29,40 @@ documentation, examples, or test coverage without weakening existing behavior.
 
 ## Verification
 
-Run the following before submitting a pull request:
+Run the following before submitting a pull request (CI enforces `GOTOOLCHAIN=local`
+against the minimum supported Go version in `go.mod`):
 
 ```bash
 test -z "$(gofmt -l $(git ls-files '*.go'))"
 
-go test ./...
-go test -race ./...
-go vet ./...
+GOTOOLCHAIN=local go test ./...
+GOTOOLCHAIN=local go test -race ./...
+GOTOOLCHAIN=local go vet ./...
 ```
+
+Install `redis-server` and `redis-cli` when testing `ratelimit/redislimiter`;
+otherwise the Redis integration tests skip. When changing bitfields or
+low-level codecs, also check a 32-bit build (`CGO_ENABLED=0 GOARCH=386 go test ./...`).
 
 Run `go test ./...` and `go vet ./...` in each nested module that you change:
 
 ```bash
 for module in dave-go dave-go/mls-go dave-go/godave; do
-  (cd "$module" && go test ./... && go vet ./...)
+  (cd "$module" && GOTOOLCHAIN=local go test ./... && GOTOOLCHAIN=local go vet ./...)
 done
 ```
 
-If a nested example or template module changes, run its tests from that module
+If a nested example or template module changes (`auditbot`, `musicbot`,
+`recorderbot` under `docs/examples/templates/`), run its tests from that module
 directory too.
+
+When adding or changing REST or OAuth2 endpoints, run the coverage inventory
+regression tests and check the scanner report against Discord's OpenAPI spec:
+
+```bash
+go test ./scripts/api_coverage/...
+go run ./scripts/api_coverage --spec path/to/openapi.json
+```
 
 ## Pull Requests
 

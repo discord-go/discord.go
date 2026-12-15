@@ -94,13 +94,15 @@ events; see [`events.md`](events.md).
 
 ## Using Sessions And Errors
 
-After READY, store the session ID and resume URL in `Session`. `CanResume` is
-true only when both are non-empty, and `ToResume(token)` includes the latest
-sequence. OP 7 reconnect requests use resume behavior. `ErrInvalidSession`
-clears state and identifies again. `ErrFatalClose` represents authentication,
-invalid intents, and other non-resumable close codes. `ErrIdentifyRateLimit`
-comes from `IdentifyTracker`, which protects the 1000-identifies-per-24-hour
-limit.
+`Client` updates `Session` with the session ID and resume URL automatically on
+`READY`. `CanResume` is true only when both are non-empty, and `ToResume(token)`
+includes the latest sequence. OP 7 reconnect requests use resume behavior.
+`ErrInvalidSession` clears state and identifies again, while
+`ErrInvalidSessionResumable` preserves session state so the client reconnects
+with `RESUME`. `ErrFatalClose` represents authentication, invalid intents, and
+other non-resumable close codes. `ErrIdentifyRateLimit` comes from
+`IdentifyTracker`, which protects the 1000-identifies-per-24-hour limit and
+honors `session_start_limit` reset timing.
 
 ## Common Patterns
 
