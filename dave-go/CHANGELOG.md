@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.6] - 2026-12-15
+
+### Fixed
+
+- Release `Session.mu` while sleeping during `retrySend` backoff attempts so
+  media `Encrypt` and `Decrypt` do not stall during `"shard is not ready"`
+  windows.
+- Add `retrySendWithGuard` so key package, commit/welcome, and
+  `ready_for_transition` retries abort with `errRetrySuperseded` if session
+  state changes while waiting.
+
 ## [v0.2.5] - 2026-12-02
 
 ### Fixed
