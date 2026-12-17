@@ -246,35 +246,9 @@ func TestRedisClusterCoordinatesWorkersAcrossNodes(t *testing.T) {
 	}
 }
 
-func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) {
-	cluster := startTestCluster(t, 1)
-	client, err := New(cluster.eval(0), Options{Namespace: "cluster-failover"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := "/channels/123/messages"
-	if err := client.UpdateRouteContext(context.Background(), "GET", path, ratelimit.Info{Bucket: "bucket", Remaining: 0, ResetAfter: 2 * time.Minute}); err != nil {
-		t.Fatal(err)
-	}
-	command := func(node int, args ...string) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		argv := append([]string{"-h", "127.0.0.1", "-p", strconv.Itoa(cluster.ports[node]), "--raw"}, args...)
-		out, err := exec.CommandContext(ctx, cluster.cli, argv...).CombinedOutput()
-		return string(out), err
-	}
-	slotText, err := command(0, "CLUSTER", "KEYSLOT", client.keys[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	slot, err := strconv.Atoi(strings.TrimSpace(slotText))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodesText, err := command(0, "CLUSTER", "NODES")
-	if err != nil {
-		t.Fatal(err)
-	}
+// clusterSlotPair resolves the slot owner and its replica to local node
+// indexes. A healthy cluster can still have a partial view of replica roles.
+func clusterSlotPair(nodesText string, ports []int, slot int) (int, int) {
 	type node struct {
 		id, primary string
 		index       int
@@ -294,7 +268,7 @@ func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) 
 		}
 		port, _ := strconv.Atoi(portText)
 		index := -1
-		for i, candidate := range cluster.ports {
+		for i, candidate := range ports {
 			if candidate == port {
 				index = i
 			}
@@ -324,17 +298,73 @@ func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) 
 		}
 	}
 	if owner.index < 0 {
-		t.Fatal("could not identify the slot owner")
+		return -1, -1
 	}
-	replica := node{index: -1}
 	for _, n := range nodes {
 		if !n.master && n.primary == owner.id {
-			replica = n
-			break
+			return owner.index, n.index
 		}
 	}
-	if replica.index < 0 {
-		t.Fatal("could not identify the owner's replica")
+	return owner.index, -1
+}
+
+func TestClusterSlotPair(t *testing.T) {
+	const primary = "a 127.0.0.1:7000@17000 myself,master - 0 0 1 connected 0-5460\n"
+	const replica = "b 127.0.0.1:7001@17001 slave a 0 0 1 connected\n"
+	ports := []int{7000, 7001}
+	if owner, peer := clusterSlotPair(primary, ports, 42); owner != 0 || peer != -1 {
+		t.Fatalf("partial topology: got (%d, %d), want (0, -1)", owner, peer)
+	}
+	if owner, peer := clusterSlotPair(replica+primary, ports, 42); owner != 0 || peer != 1 {
+		t.Fatalf("complete topology: got (%d, %d), want (0, 1)", owner, peer)
+	}
+	if owner, peer := clusterSlotPair(replica+primary, ports, 6000); owner != -1 || peer != -1 {
+		t.Fatalf("unknown slot: got (%d, %d), want (-1, -1)", owner, peer)
+	}
+}
+
+func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) {
+	cluster := startTestCluster(t, 1)
+	client, err := New(cluster.eval(0), Options{Namespace: "cluster-failover"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/channels/123/messages"
+	if err := client.UpdateRouteContext(context.Background(), "GET", path, ratelimit.Info{Bucket: "bucket", Remaining: 0, ResetAfter: 2 * time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	command := func(node int, args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		argv := append([]string{"-h", "127.0.0.1", "-p", strconv.Itoa(cluster.ports[node]), "--raw"}, args...)
+		out, err := exec.CommandContext(ctx, cluster.cli, argv...).CombinedOutput()
+		return string(out), err
+	}
+	slotText, err := command(0, "CLUSTER", "KEYSLOT", client.keys[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot, err := strconv.Atoi(strings.TrimSpace(slotText))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// CLUSTER INFO can report ok before CLUSTER NODES has learned which
+	// replica follows the slot owner. Wait for that mapping before testing lag.
+	deadline := time.Now().Add(15 * time.Second)
+	var owner, replica int
+	for {
+		nodesText, err := command(0, "CLUSTER", "NODES")
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, replica = clusterSlotPair(nodesText, cluster.ports, slot)
+		if replica >= 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing owner or replica for slot %d: %s", slot, nodesText)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	infoValue := func(info, key string) string {
 		for _, line := range strings.Split(info, "\n") {
@@ -344,7 +374,7 @@ func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) 
 		}
 		return ""
 	}
-	primaryInfo, err := command(owner.index, "INFO", "replication")
+	primaryInfo, err := command(owner, "INFO", "replication")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,9 +382,9 @@ func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) 
 	if err != nil {
 		t.Fatalf("primary replication offset: %v", err)
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	deadline = time.Now().Add(15 * time.Second)
 	for {
-		info, err := command(replica.index, "INFO", "replication")
+		info, err := command(replica, "INFO", "replication")
 		offset, _ := strconv.ParseInt(infoValue(info, "slave_repl_offset"), 10, 64)
 		if err == nil && infoValue(info, "master_link_status") == "up" && offset >= targetOffset {
 			break
@@ -364,13 +394,13 @@ func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) 
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if err := cluster.processes[owner.index].Process.Kill(); err != nil {
+	if err := cluster.processes[owner].Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(30 * time.Second)
 	for {
-		info, e1 := command(replica.index, "INFO", "replication")
-		state, e2 := command(replica.index, "CLUSTER", "INFO")
+		info, e1 := command(replica, "INFO", "replication")
+		state, e2 := command(replica, "CLUSTER", "INFO")
 		if e1 == nil && e2 == nil && infoValue(info, "role") == "master" && strings.Contains(state, "cluster_state:ok") {
 			break
 		}
@@ -379,7 +409,7 @@ func TestRedisClusterAutomaticFailoverPreservesReplicatedCooldown(t *testing.T) 
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	worker, err := New(cluster.eval(replica.index), Options{Namespace: "cluster-failover"})
+	worker, err := New(cluster.eval(replica), Options{Namespace: "cluster-failover"})
 	if err != nil {
 		t.Fatal(err)
 	}
