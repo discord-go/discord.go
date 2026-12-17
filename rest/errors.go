@@ -2,14 +2,43 @@ package rest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 )
 
+// publicRoute omits credentials from diagnostic paths. Discord embeds the
+// token immediately after the webhook or interaction ID.
+func publicRoute(bucket string) string {
+	kind, rest, ok := strings.Cut(strings.TrimPrefix(bucket, "/"), "/")
+	if !ok || (kind != "webhooks" && kind != "interactions") {
+		return bucket
+	}
+	id, _, hasToken := strings.Cut(rest, "/")
+	if !hasToken {
+		return bucket
+	}
+	return "/" + kind + "/" + id + "/[redacted]"
+}
+
+// net/http includes the full URL in transport errors. Copy the error so
+// callers can still inspect the underlying cause and timeout status.
+func redactRequestError(bucket string, err error) error {
+	route := publicRoute(bucket)
+	var target *url.Error
+	if route == bucket || !errors.As(err, &target) {
+		return err
+	}
+	safe := *target
+	safe.URL = route
+	return &safe
+}
+
 // RateLimitError is returned when a request exhausts the client's retry
-// budget. It carries the bucket, the final retry-after duration, and the
-// number of retries already performed. A caller that receives it should
-// wait at least RetryAfter before attempting the request again.
+// budget. Bucket hides webhook and interaction tokens. Retries counts the
+// retries already performed. Wait at least RetryAfter before trying again.
 type RateLimitError struct {
 	Bucket     string
 	RetryAfter time.Duration

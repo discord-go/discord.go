@@ -141,7 +141,7 @@ func (c *Client) recordLimits(ctx context.Context, method, path string, resp *go
 
 func (c *Client) waitRetry(ctx context.Context, bucket string, delay time.Duration, retries int) error {
 	if c.MaxRetries > 0 && retries >= c.MaxRetries {
-		return &RateLimitError{Bucket: bucket, RetryAfter: delay, Retries: retries}
+		return &RateLimitError{Bucket: publicRoute(bucket), RetryAfter: delay, Retries: retries}
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -164,12 +164,16 @@ func (c *Client) RequestNoAuth(ctx context.Context, method, path string, body an
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body any, v any, authenticate bool) error {
-	return c.requestWithDecoder(ctx, method, path, body, authenticate, func(respBody []byte) error {
+	return c.requestWithDecoder(ctx, method, path, body, authenticate, jsonDecoder(v))
+}
+
+func jsonDecoder(v any) func([]byte) error {
+	return func(respBody []byte) error {
 		if v != nil && len(respBody) > 0 {
 			return json.Unmarshal(respBody, v)
 		}
 		return nil
-	})
+	}
 }
 
 // requestRaw performs an authenticated request and returns the response body
@@ -188,24 +192,26 @@ func (c *Client) requestRaw(ctx context.Context, method, path string, body any) 
 }
 
 func (c *Client) requestWithDecoder(ctx context.Context, method, path string, body any, authenticate bool, decode func([]byte) error) error {
-	requestURL := c.BaseURL + path
-
 	var reqBodyBytes []byte
+	var contentType string
 	if body != nil {
 		var err error
 		reqBodyBytes, err = json.Marshal(body)
 		if err != nil {
 			return err
 		}
+		contentType = "application/json"
 	}
+	return c.sendRequest(ctx, method, path, reqBodyBytes, contentType, authenticate, decode)
+}
 
-	bucket := path
-	if idx := strings.Index(path, "?"); idx != -1 {
-		bucket = path[:idx]
-	}
+// sendRequest replays the same encoded body with a fresh reader on each
+// attempt. The limiter must always see the original route, including tokens.
+func (c *Client) sendRequest(ctx context.Context, method, path string, reqBodyBytes []byte, contentType string, authenticate bool, decode func([]byte) error) error {
+	requestURL := c.BaseURL + path
+	bucket, _, _ := strings.Cut(path, "?")
 
-	retries := 0
-	for {
+	for retries := 0; ; retries++ {
 		if err := c.checkInvalidRequests(); err != nil {
 			return err
 		}
@@ -217,14 +223,14 @@ func (c *Client) requestWithDecoder(ctx context.Context, method, path string, bo
 
 		req, err := gohttp.NewRequestWithContext(ctx, method, requestURL, reqBody)
 		if err != nil {
-			return err
+			return redactRequestError(bucket, err)
 		}
 
 		if authenticate && c.AuthMode != AuthNone && c.token != "" {
 			req.Header.Set("Authorization", string(c.AuthMode)+" "+c.token)
 		}
-		if reqBodyBytes != nil {
-			req.Header.Set("Content-Type", "application/json")
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
 		}
 		if reason, ok := ReasonFromContext(ctx); ok {
 			req.Header.Set("X-Audit-Log-Reason", url.QueryEscape(reason))
@@ -238,7 +244,7 @@ func (c *Client) requestWithDecoder(ctx context.Context, method, path string, bo
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
 			release()
-			return err
+			return redactRequestError(bucket, err)
 		}
 
 		respBody, err := readResponseBody(resp.Body)
@@ -256,8 +262,7 @@ func (c *Client) requestWithDecoder(ctx context.Context, method, path string, bo
 			if err := c.waitRetry(ctx, bucket, waitDuration, retries); err != nil {
 				return err
 			}
-			retries++
-			continue // Retry the request
+			continue
 		}
 
 		if resp.StatusCode >= 400 {
