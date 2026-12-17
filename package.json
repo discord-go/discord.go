@@ -4,12 +4,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "docs:dev": "vitepress dev docs --host",
+    "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs"
   },
   "devDependencies": {
     "vitepress": "^1.6.3",
     "vue": "^3.5.47"
+  },
+  "overrides": {
+    "vite": "6.4.6"
   }
 }
