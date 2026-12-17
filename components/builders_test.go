@@ -143,3 +143,53 @@ func TestSelectOptionBuilderEmojiWireFormat(t *testing.T) {
 		t.Errorf("option without emoji decoded %#v, want nil", decoded.Options[2].Emoji)
 	}
 }
+func TestButtonBuilderSetEmoji(t *testing.T) {
+	button := NewButtonBuilder().
+		SetCustomID("confirm").
+		SetLabel("Confirm").
+		SetStyle(ButtonStyleSuccess).
+		SetEmoji(map[string]interface{}{"name": "✅"}).
+		Build()
+
+	encoded, err := json.Marshal(button)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+
+	emoji, ok := decoded["emoji"].(map[string]interface{})
+	if !ok || emoji["name"] != "✅" {
+		t.Fatalf("unexpected emoji: %s", encoded)
+	}
+}
+func TestButtonBuilderSetSKUID(t *testing.T) {
+	button := NewButtonBuilder().
+		SetStyle(ButtonStylePremium).
+		SetSKUID("1088510058284990888").
+		Build()
+
+	encoded, err := json.Marshal(button)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var decoded map[string]interface{}
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+
+	if decoded["sku_id"] != "1088510058284990888" ||
+		decoded["style"] != float64(ButtonStylePremium) {
+		t.Fatalf("unexpected premium button JSON: %s", encoded)
+	}
+
+	for _, field := range []string{"custom_id", "label", "url", "emoji"} {
+		if _, present := decoded[field]; present {
+			t.Fatalf("unexpected field %q in %s", field, encoded)
+		}
+	}
+}
