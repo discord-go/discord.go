@@ -71,11 +71,12 @@ Install the application with the command scope and test the command in a guild.
 ## Creating/Configuration
 
 Create an interactive button with `components.NewButtonBuilder`, then set
-`CustomID`, `Label`, `Style`, and optionally `Disabled` or `Emoji`. Use one of
+`CustomID`, `Label`, `Style`, and optionally `Disabled` or `Emoji` (with
+`SetEmoji`, for example `map[string]interface{}{"name": "✅"}`). Use one of
 `ButtonStylePrimary`, `Secondary`, `Success`, or `Danger` for custom-ID buttons.
 Use `ButtonStyleLink` with `SetURL` for navigation-only buttons. Premium buttons
-use the `SKUID` field directly on `components.Button` when that Discord feature
-is required.
+use `ButtonStylePremium` with `SetSKUID` (or the `SKUID` field on
+`components.Button`) and must not set a custom ID, label, URL, or emoji.
 
 Put buttons in an action row with `NewActionRowBuilder().AddComponents(...)`.
 Register the route before `Run`; use `ButtonPrefix` when the ID contains data,
@@ -184,8 +185,8 @@ button := components.NewButtonBuilder().
   `Disabled`, and `SKUID` fields, plus `Type() ComponentType` and
   `MarshalJSON()`.
 - `NewButtonBuilder() *ButtonBuilder` creates a builder. Its
-  `SetCustomID`, `SetLabel`, `SetURL`, `SetStyle`, `SetDisabled`, and `Build`
-  methods return or produce the button.
+  `SetCustomID`, `SetLabel`, `SetURL`, `SetStyle`, `SetDisabled`, `SetEmoji`,
+  `SetSKUID`, and `Build` methods return or produce the button.
 - `NewActionRowBuilder`, `ActionRowBuilder.AddComponents`, and `Build` wrap a
   button in a legacy action row.
 - `Router.Button(customID string, handler InteractionHandler)` registers an

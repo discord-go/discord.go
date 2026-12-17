@@ -58,9 +58,13 @@ func main() {
 
 ## Creating Legacy Components
 
-`ButtonBuilder` has `SetCustomID`, `SetLabel`, `SetURL`, `SetStyle`, and
-`SetDisabled`; styles are Primary, Secondary, Success, Danger, Link, and
-Premium. `ActionRowBuilder.AddComponents` accepts any `Component`. String
+`ButtonBuilder` has `SetCustomID`, `SetLabel`, `SetURL`, `SetStyle`,
+`SetDisabled`, `SetEmoji`, and `SetSKUID`; styles are Primary, Secondary,
+Success, Danger, Link, and Premium. `SetEmoji` takes a JSON-compatible emoji
+object, such as `map[string]interface{}{"name": "✅"}` for a Unicode emoji.
+`SetSKUID` is for Premium buttons, which Discord requires to omit custom ID,
+label, URL, and emoji. `ActionRowBuilder.AddComponents` accepts any
+`Component`. String
 selects use `StringSelectBuilder.AddOptions`, which accepts `SelectOption` or
 `*SelectOptionBuilder`; option builders expose label, value, description,
 emoji, and default. `SetEmoji` takes a JSON-compatible emoji object, such as

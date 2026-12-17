@@ -129,6 +129,14 @@ func (b *ButtonBuilder) SetDisabled(disabled bool) *ButtonBuilder {
 	b.component.Disabled = disabled
 	return b
 }
+func (b *ButtonBuilder) SetEmoji(value interface{}) *ButtonBuilder {
+	b.component.Emoji = value
+	return b
+}
+func (b *ButtonBuilder) SetSKUID(id string) *ButtonBuilder {
+	b.component.SKUID = id
+	return b
+}
 func (b *ButtonBuilder) Build() Button               { return b.component }
 func (b ButtonBuilder) Type() ComponentType          { return b.component.Type() }
 func (b ButtonBuilder) MarshalJSON() ([]byte, error) { return b.component.MarshalJSON() }

@@ -46,6 +46,7 @@ func main() {
 			SetCustomID("buttons:done").
 			SetLabel("Complete").
 			SetStyle(components.ButtonStyleSuccess).
+			SetEmoji(map[string]interface{}{"name": "✅"}).
 			Build()
 		link := components.NewButtonBuilder().
 			SetLabel("Discord developers").

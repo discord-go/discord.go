@@ -196,7 +196,8 @@ button := components.NewButtonBuilder().
   `NewContainerBuilder`.
 - Builder methods include `SetContent`, `SetDivider`, `SetSpacing`, `SetURL`,
   `AddItems`, `AddItemBuilders`, `SetCustomID`, `SetCustomId`, `SetLabel`,
-  `SetURL`, `SetStyle`, `SetDisabled`, `SetPlaceholder`, `SetChannelTypes`,
+  `SetURL`, `SetStyle`, `SetDisabled`, `SetSKUID`, `SetPlaceholder`,
+  `SetChannelTypes`,
   `SetMinValues`, `SetMaxValues`, `SetLabel`, `SetValue`, `SetDescription`,
   `SetEmoji`, `SetDefault`, `SetRequired`, `SetMinLength`, `SetMaxLength`,
   `AddOptions`, `AddComponents`, `AddTextDisplayComponents`,
