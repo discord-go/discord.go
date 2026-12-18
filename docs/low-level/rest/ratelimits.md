@@ -40,6 +40,10 @@ the client backs off one second between attempts. `Client.BucketState(route)`
 exposes the limiter's current state for a route so callers can inspect
 remaining budget and reset time without guessing.
 
+For webhook and interaction routes, `RateLimitError.Bucket` omits the token
+and everything after it. Pass the original route without its query string to
+`Client.BucketState` and keep that route out of logs.
+
 ## Quick Start
 
 ```go

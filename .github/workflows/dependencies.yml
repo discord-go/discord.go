@@ -1,0 +1,47 @@
+name: Dependency checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**/go.mod'
+      - '**/go.sum'
+      - 'go.work'
+      - 'go.work.sum'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/dependencies.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  go-vulnerabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+      - name: Check reachable vulnerabilities in all workspace modules
+        run: |
+          govulncheck ./... ./dave-go/... ./dave-go/godave/... ./dave-go/mls-go/... \
+            ./docs/examples/templates/auditbot/... ./docs/examples/templates/musicbot/... \
+            ./docs/examples/templates/recorderbot/...
+
+  docs-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm audit --audit-level=high
+      - run: npm run docs:build

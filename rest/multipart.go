@@ -8,9 +8,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
-	gohttp "net/http"
 	"net/textproto"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,14 +209,14 @@ func (c *Client) RequestMultipartNoAuth(ctx context.Context, method, path string
 // files. This is used by Discord endpoints such as sticker creation that do not
 // accept payload_json.
 func (c *Client) RequestMultipartForm(ctx context.Context, method, path string, fields map[string]string, files []File, v any) error {
-	return c.requestMultipartForm(ctx, method, path, fields, "files[0]", files, v)
+	return c.requestMultipartForm(ctx, method, path, fields, "files[0]", files, v, true)
 }
 
 func (c *Client) RequestMultipartFormNamedFile(ctx context.Context, method, path string, fields map[string]string, fileField string, files []File, v any) error {
-	return c.requestMultipartForm(ctx, method, path, fields, fileField, files, v)
+	return c.requestMultipartForm(ctx, method, path, fields, fileField, files, v, true)
 }
 
-func (c *Client) requestMultipartForm(ctx context.Context, method, path string, fields map[string]string, fileField string, files []File, v any) error {
+func (c *Client) requestMultipartForm(ctx context.Context, method, path string, fields map[string]string, fileField string, files []File, v any, authenticate bool) error {
 	contents, err := c.readFileContents(files)
 	if err != nil {
 		return err
@@ -246,159 +244,17 @@ func (c *Client) requestMultipartForm(ctx context.Context, method, path string, 
 	if err := writer.Close(); err != nil {
 		return err
 	}
-	bucket := strings.SplitN(path, "?", 2)[0]
-	for retries := 0; ; retries++ {
-		if err := c.checkInvalidRequests(); err != nil {
-			return err
-		}
-		req, err := gohttp.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewReader(body.Bytes()))
-		if err != nil {
-			return err
-		}
-		if c.AuthMode != AuthNone && c.token != "" {
-			req.Header.Set("Authorization", string(c.AuthMode)+" "+c.token)
-		}
-		req.Header.Set("Content-Type", writer.FormDataContentType())
-		if reason, ok := ReasonFromContext(ctx); ok {
-			req.Header.Set("X-Audit-Log-Reason", url.QueryEscape(reason))
-		}
-		release, err := c.acquireRoute(ctx, method, bucket)
-		if err != nil {
-			return err
-		}
-		resp, err := c.HTTPClient.Do(req)
-		if err != nil {
-			release()
-			return err
-		}
-		responseBody, readErr := readResponseBody(resp.Body)
-		resp.Body.Close()
-		delay, limitErr := c.recordLimits(ctx, method, bucket, resp, responseBody)
-		release()
-		if readErr != nil {
-			return readErr
-		}
-		if limitErr != nil {
-			return limitErr
-		}
-		if resp.StatusCode == gohttp.StatusTooManyRequests {
-			if err := c.waitRetry(ctx, bucket, delay, retries); err != nil {
-				return err
-			}
-			continue
-		}
-		if resp.StatusCode >= 400 {
-			return responseError(resp.StatusCode, responseBody)
-		}
-		if v != nil && len(responseBody) > 0 {
-			return json.Unmarshal(responseBody, v)
-		}
-		return nil
-	}
+	return c.sendRequest(ctx, method, path, body.Bytes(), writer.FormDataContentType(), authenticate, jsonDecoder(v))
 }
 
 func (c *Client) requestMultipart(ctx context.Context, method, path string, payload any, files []File, v any, authenticate bool) error {
-	requestURL := c.BaseURL + path
-
-	var payloadBytes []byte
+	var fields map[string]string
 	if payload != nil {
-		var err error
-		payloadBytes, err = json.Marshal(payload)
+		data, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
+		fields = map[string]string{"payload_json": string(data)}
 	}
-
-	// Read all files into memory so we can retry if needed. Reusable Files
-	// supply their stored content; size and count limits are enforced here.
-	fileContents, err := c.readFileContents(files)
-	if err != nil {
-		return err
-	}
-
-	bucket := path
-	if idx := strings.Index(path, "?"); idx != -1 {
-		bucket = path[:idx]
-	}
-
-	for retries := 0; ; retries++ {
-		if err := c.checkInvalidRequests(); err != nil {
-			return err
-		}
-		var b bytes.Buffer
-		w := multipart.NewWriter(&b)
-
-		if payloadBytes != nil {
-			if err := w.WriteField("payload_json", string(payloadBytes)); err != nil {
-				return err
-			}
-		}
-
-		for i, file := range files {
-			part, err := createFormFilePart(w, fmt.Sprintf("files[%d]", i), file.Name, file.ContentType)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(part, bytes.NewReader(fileContents[i])); err != nil {
-				return err
-			}
-		}
-
-		if err := w.Close(); err != nil {
-			return err
-		}
-
-		req, err := gohttp.NewRequestWithContext(ctx, method, requestURL, &b)
-		if err != nil {
-			return err
-		}
-
-		if authenticate && c.AuthMode != AuthNone && c.token != "" {
-			req.Header.Set("Authorization", string(c.AuthMode)+" "+c.token)
-		}
-		req.Header.Set("Content-Type", w.FormDataContentType())
-
-		if reason, ok := ReasonFromContext(ctx); ok {
-			req.Header.Set("X-Audit-Log-Reason", url.QueryEscape(reason))
-		}
-
-		release, err := c.acquireRoute(ctx, method, bucket)
-		if err != nil {
-			return err
-		}
-
-		resp, err := c.HTTPClient.Do(req)
-		if err != nil {
-			release()
-			return err
-		}
-
-		respBody, err := readResponseBody(resp.Body)
-		resp.Body.Close()
-		delay, limitErr := c.recordLimits(ctx, method, bucket, resp, respBody)
-		release()
-		if err != nil {
-			return err
-		}
-		if limitErr != nil {
-			return limitErr
-		}
-
-		if resp.StatusCode == 429 {
-			if err := c.waitRetry(ctx, bucket, delay, retries); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if resp.StatusCode >= 400 {
-			return responseError(resp.StatusCode, respBody)
-		}
-
-		if v != nil && len(respBody) > 0 {
-			return json.Unmarshal(respBody, v)
-		}
-
-		return nil
-	}
+	return c.requestMultipartForm(ctx, method, path, fields, "files[0]", files, v, authenticate)
 }

@@ -1,17 +1,99 @@
 package rest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	dohttp "github.com/discord-go/discord.go/http"
 	"github.com/discord-go/discord.go/ratelimit"
 )
+
+func TestMultipartRetryReplaysEncodedBody(t *testing.T) {
+	const route = "/interactions/123/private-token/callback"
+	const path = route + "?with_response=true"
+	limiter := &mockLimiter{WaitFunc: func(_ context.Context, bucket string) error {
+		if bucket != route {
+			t.Fatalf("limiter got %q, want original route", bucket)
+		}
+		return nil
+	}}
+	var firstBody []byte
+	var firstType string
+	attempts := 0
+	client := New("bot-token", limiter, &mockHTTPClient{DoFunc: func(req *http.Request) (*http.Response, error) {
+		attempts++
+		defer req.Body.Close()
+		if req.URL.RequestURI() != "/api/v10"+path || req.Header.Get("Authorization") != "" {
+			t.Fatal("callback route changed or got an authorization header")
+		}
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempts == 1 {
+			firstBody, firstType = body, req.Header.Get("Content-Type")
+			if !bytes.Contains(body, []byte("file contents")) || !bytes.Contains(body, []byte(`{"type":4}`)) {
+				t.Fatal("missing file or payload")
+			}
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader(`{"retry_after":0.001}`))}, nil
+		}
+		if firstType != req.Header.Get("Content-Type") || !bytes.Equal(firstBody, body) {
+			t.Fatal("multipart body or boundary changed on retry")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"ok"}`))}, nil
+	}})
+	files := []File{{Name: "file.txt", Reader: strings.NewReader("file contents")}}
+	var result struct{ ID string }
+	if err := client.RequestMultipartNoAuth(context.Background(), "POST", path, map[string]int{"type": 4}, files, &result); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || result.ID != "ok" {
+		t.Fatalf("got %d attempts and result %+v", attempts, result)
+	}
+}
+
+func TestRequestRedactsTokenRoutes(t *testing.T) {
+	for _, route := range []string{"/webhooks/123/private-token", "/webhooks/123/private-token/messages/@original", "/interactions/123/private-token/callback"} {
+		t.Run(route, func(t *testing.T) {
+			limiter := &mockLimiter{WaitFunc: func(_ context.Context, bucket string) error {
+				if bucket != route {
+					t.Fatal("incorrect limiter key")
+				}
+				return nil
+			}}
+			transport := &mockHTTPClient{DoFunc: func(req *http.Request) (*http.Response, error) {
+				return nil, &url.Error{Op: "Post", URL: req.URL.String(), Err: context.DeadlineExceeded}
+			}}
+			client := New("", limiter, transport)
+			client.MaxRetries = 1
+			path := route + "?wait=true"
+			err := client.RequestNoAuth(context.Background(), "POST", path, nil, nil)
+			var requestErr *url.Error
+			if !errors.As(err, &requestErr) || !errors.Is(err, context.DeadlineExceeded) || !requestErr.Timeout() {
+				t.Fatalf("lost transport error: %v", err)
+			}
+			if strings.Contains(err.Error(), "private-token") || strings.Contains(requestErr.URL, "private-token") {
+				t.Fatal("transport error included token")
+			}
+			transport.DoFunc = func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader(`{"retry_after":0.001}`))}, nil
+			}
+			err = client.RequestNoAuth(context.Background(), "POST", path, nil, nil)
+			var limited *RateLimitError
+			if !errors.As(err, &limited) || limited.Retries != 1 || !strings.HasSuffix(limited.Bucket, "/123/[redacted]") || strings.Contains(err.Error(), "private-token") {
+				t.Fatalf("unexpected rate limit error: %v", err)
+			}
+		})
+	}
+}
 
 func TestRequest_DefaultMaxRetriesBounds429(t *testing.T) {
 	var attempts atomic.Int32

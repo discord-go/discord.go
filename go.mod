@@ -12,6 +12,6 @@ require (
 require (
 	github.com/discord-go/discord.go/dave-go/mls-go v0.2.4 // indirect
 	golang.org/x/crypto v0.33.0 // indirect
-	golang.org/x/net v0.26.0 // indirect
+	golang.org/x/net v0.35.0 // indirect
 	golang.org/x/sys v0.30.0 // indirect
 )
