@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.5] - 2026-12-18
+
+### Changed
+
+- Update `golang.org/x/crypto` to v0.33.0 for ChaCha20-Poly1305 and HKDF,
+  and `golang.org/x/sys` to v0.30.0. Go 1.22 remains the minimum.
+
 ## [v0.2.4] - 2026-11-28
 
 ### Fixed
