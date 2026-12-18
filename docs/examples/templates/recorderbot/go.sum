@@ -1,11 +1,11 @@
-github.com/discord-go/discord.go v0.20.0-skill h1:MqIDnZe+vlQmzmoPjOqPdtsQXgQzm5WD948Ayhp0nh0=
-github.com/discord-go/discord.go v0.20.0-skill/go.mod h1:UzYkT2AylGeobagT44x1JAfFTKP83uLAothXZbnZDe8=
-github.com/discord-go/discord.go/dave-go v0.2.6 h1:vnvmD0cEinZPkSM1gLP0/3MypXdmn4WE0Q4b+Klp9kg=
-github.com/discord-go/discord.go/dave-go v0.2.6/go.mod h1:qsensLzoVjoJZ1NbhZHGzMpGTu5qvRmv+BBZIlpidgY=
+github.com/discord-go/discord.go v0.20.1-skill h1:jSUQgHn6aVS76q3AcH+h1kyuYLlB9qZdT7SV3WUOqgo=
+github.com/discord-go/discord.go v0.20.1-skill/go.mod h1:W28iPOcfJAVpRYjH1ifjRgJHI1w2SfOMJp8yW/mrPn0=
+github.com/discord-go/discord.go/dave-go v0.2.7 h1:iBwiiAS3L8x0qOLUPVJf8gp3I7z8z6jmWfhX1yGbwh0=
+github.com/discord-go/discord.go/dave-go v0.2.7/go.mod h1:h7NilpyJqiIycTttM6dkbDhfGtLo5E3fBx2zU0x7Sm0=
 github.com/discord-go/discord.go/dave-go/godave v0.2.1 h1:qE2exgjDEgPrfPnIcDdOyumKBvMd3HpsSyM3w0CeY6g=
 github.com/discord-go/discord.go/dave-go/godave v0.2.1/go.mod h1:x0zcDORmOnrvcNSyvPt5AvQ5jDqflqhocnFI+5QtCwE=
-github.com/discord-go/discord.go/dave-go/mls-go v0.2.4 h1:hplvCxFgrJvVjXJg1UGlzKUM9H2EtdKQj1eb0BO5jV8=
-github.com/discord-go/discord.go/dave-go/mls-go v0.2.4/go.mod h1:kkMKXzmD+JBCXwheyvjvV9QzOcWuQSI8YlL4h0WvaJc=
+github.com/discord-go/discord.go/dave-go/mls-go v0.2.5 h1:oIvZUE+cQZx/dsfgcgtBcZmJpmZ4ibAzGbOS020Xrkk=
+github.com/discord-go/discord.go/dave-go/mls-go v0.2.5/go.mod h1:LPZEa1PP5pl0fKC712/2+Cfe7paKgc6tUh310rOYz4I=
 github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 h1:PYKzliEgITjLJoJqbV90S0YRaG8LNAsICH6fp6MApC0=
 github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4/go.mod h1:r4w70xmWCQKmi1ONH4KIaBptdivuRPyosB9RmPlGEwA=
 golang.org/x/crypto v0.33.0 h1:IOBPskki6Lysi0lo9qQvbxiQ+FvsCC/YWOecCHAixus=
