@@ -2,7 +2,8 @@
 
 ## Overview
 
-discord.go is a Go module, so installation means creating a module, selecting a compatible Go toolchain, and importing the packages used by your bot. This is the discord.go version of the Discord.js Installation topic: there is no global CLI or `node_modules` directory to configure.
+Install the published bot package in your application's Go module. Use a
+local checkout when testing changes to the library itself.
 
 ## Architecture
 
@@ -17,28 +18,15 @@ The root `go.mod` declares module path `github.com/discord-go/discord.go` and Go
 
 ## Quick Start
 
-From the repository root, the shortest complete run is:
+In an empty directory, create a module and install the published release.
 
 ```bash
-go test ./...
-export DISCORD_TOKEN='replace-with-a-bot-token'
-go run ./docs/examples/code/ping
-```
-
-For a separate application module, use a local replacement while developing against this checkout:
-
-```bash
-mkdir my-bot
-cd my-bot
 go mod init example.com/my-bot
-go mod edit -replace github.com/discord-go/discord.go=/path/to/discord.go
-go mod edit -replace github.com/discord-go/discord.go/dave-go=/path/to/discord.go/dave-go
-go mod edit -replace github.com/discord-go/discord.go/dave-go/godave=/path/to/discord.go/dave-go/godave
-go mod edit -replace github.com/discord-go/discord.go/dave-go/mls-go=/path/to/discord.go/dave-go/mls-go
-go get github.com/discord-go/discord.go@v0.16.1-wid
+go get github.com/discord-go/discord.go/bot@v0.20.1-skill
 ```
 
-Save this complete `main.go` in that module:
+Save the program below as `main.go`, set `DISCORD_TOKEN` in your environment
+and run `go run .`.
 
 ```go
 package main
@@ -70,9 +58,23 @@ func main() {
 }
 ```
 
-## Creating/Using
+## Testing a local checkout
 
-Use the repository's declared module path when importing local packages. If your application lives inside this repository, no `replace` directive is needed. For a separate application, prefer the published version. Local checkout development also needs replacements for the three nested DAVE modules; see [releasing](../../releasing.md) for their module paths. Run `go mod tidy` after changing imports.
+Inside the repository, `go.work` selects the local modules. Run
+`go run ./docs/examples/code/ping` from the repository root to try the sample.
+
+To test changes from a separate application, start with the module above
+and replace all four modules with their checkout paths. Remove these local
+overrides before deploying.
+
+```bash
+go mod edit -replace github.com/discord-go/discord.go=/path/to/discord.go
+go mod edit -replace github.com/discord-go/discord.go/dave-go=/path/to/discord.go/dave-go
+go mod edit -replace github.com/discord-go/discord.go/dave-go/godave=/path/to/discord.go/dave-go/godave
+go mod edit -replace github.com/discord-go/discord.go/dave-go/mls-go=/path/to/discord.go/dave-go/mls-go
+go mod tidy
+go test ./...
+```
 
 ## Common Patterns
 
@@ -113,6 +115,7 @@ go run main.go
 ### Correct
 
 ```bash
+go run .
 ```
 
 Running the package with `go run .` includes all Go files in the package and catches module/import problems earlier.
@@ -137,4 +140,4 @@ Running the package with `go run .` includes all Go files in the package and cat
 - [App Setup](app-setup.md)
 - [Adding Your App](adding-your-app.md)
 - [Linter](linter.md)
-- [Commands](../commands/README.md)
+- [Commands](../commands/index.md)

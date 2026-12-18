@@ -228,15 +228,16 @@ the old ceiling.
 
 ### Bounded REST retries and idempotent HTTP retries
 
-- `rest.New` now initializes `Client.MaxRetries` to `rest.DefaultMaxRetries`
-  (`5`) and `Client.MaxFileSize` to `rest.DefaultMaxFileSize` (`20 MiB`) so
-  permanently rate-limited routes return `*rest.RateLimitError` instead of
-  looping indefinitely. Struct literals (`&rest.Client{}`) keep `MaxRetries == 0`
-  (unbounded).
-- `http.DefaultRetrier` no longer retries HTTP `429` responses (rate-limit
-  waiting belongs exclusively to `rest`) and skips non-idempotent methods such
-  as `POST`/`PATCH`/`DELETE` unless an `Idempotency-Key` or `X-Idempotency-Key`
-  header is present or `http.Client.RetryNonIdempotent` is enabled.
+- `rest.New` sets `Client.MaxRetries` to `rest.DefaultMaxRetries` (5).
+  Exhausting the retry budget returns `*rest.RateLimitError`. A client
+  constructed with a struct literal retains the unbounded zero value.
+- `Client.MaxFileSize` defaults to `rest.DefaultMaxFileSize` (100 MiB per
+  file). Discord may apply a lower limit to the destination.
+- The REST client handles HTTP `429` responses. For other transient errors,
+  `http.DefaultClient` can retry idempotent methods including `DELETE`.
+  Retrying `POST` or `PATCH` requires an `Idempotency-Key` or
+  `X-Idempotency-Key` header or `http.DefaultClient.RetryNonIdempotent`.
+  A request with a body also needs `GetBody` for HTTP retries.
 
 ### Gateway resume and identify rate limits
 
@@ -256,3 +257,26 @@ the old ceiling.
   `ModifyScheduledEventException`, `DeleteScheduledEventException`,
   `GetScheduledEventUserCounts`, and `ListScheduledEventExceptionUsers`.
 - Added `oauth2.Client.PublicKeys` and `oauth2.Client.UserInfo`.
+
+## Upgrading to v0.20.1-skill
+
+Go 1.22 remains supported. To upgrade an existing bot, run the following
+commands from its module directory.
+
+```sh
+go get github.com/discord-go/discord.go/bot@v0.20.1-skill
+go mod tidy
+go test ./...
+```
+
+If you use `rest.RateLimitError.Bucket` to look up limiter state, keep the
+original route without its query string and pass it to `Client.BucketState`.
+For webhook and interaction requests the error now reports a path such as
+`/webhooks/123/[redacted]`. Keep the original route private.
+
+Multipart retries reuse the encoded upload. A reader supplied in `rest.File`
+is consumed once per call. Use `rest.FileFromBytes` or `rest.FileFromPath`
+to reuse a file across separate calls.
+
+Existing button code continues to work. The [button example](examples/interactions/buttons.md)
+shows how to use `SetEmoji` and `SetSKUID`.

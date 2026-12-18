@@ -16,13 +16,19 @@ route bucket key is selected. A non-nil body is marshaled and sends
 that becomes the URL-escaped `X-Audit-Log-Reason` header;
 `ReasonFromContext` reads it back.
 
-After `Limiter.Wait`, the request is sent. Headers update the limiter. A 429
-uses the JSON `retry_after`, then the `Retry-After` header, then reset timing,
-and retries while the context remains active. Responses at 400 or above become
-`*APIError`, except CAPTCHA-shaped bodies which become `*CaptchaError`. Both
+The client reserves the route before sending each request and updates the
+limiter from the response headers. For a 429 it checks JSON `retry_after`,
+then the `Retry-After` header, then reset timing. If all three are missing
+or unusable, it waits one second. Both JSON and multipart requests observe
+the context and the [retry budget](ratelimits.md). Exhausting the budget
+returns `*RateLimitError`.
+
+Other responses at 400 or above become `*APIError`, except CAPTCHA-shaped
+bodies which become `*CaptchaError`. Both
 carry HTTP status, API code/message, and structured fields where available.
-The invalid-request guard records 401, 403, and 429 responses and can return
-`ErrInvalidRequestLimitExceeded` before another request is sent.
+The invalid-request guard counts 401 and 403 responses, plus 429 responses
+outside the shared scope. It can return `ErrInvalidRequestLimitExceeded`
+before another request is sent.
 
 ## Quick Start
 
@@ -96,7 +102,7 @@ to avoid authenticating ordinary bot operations.
 The exported request API is `Client.Request`, `Client.RequestNoAuth`,
 `WithReason`, `ReasonFromContext`, `APIError.Error`, `CaptchaError.Error`, and
 `ErrInvalidRequestLimitExceeded`. Client construction and authentication are
-covered in [`README.md`](README.md); rate-limit behavior is in [`ratelimits.md`](ratelimits.md).
+covered in [`index.md`](index.md); rate-limit behavior is in [`ratelimits.md`](ratelimits.md).
 
 ## Examples
 
@@ -106,6 +112,6 @@ contacting Discord.
 
 ## Related APIs
 
-- [`README.md`](README.md)
+- [`index.md`](index.md)
 - [`ratelimits.md`](ratelimits.md)
 - [`uploads.md`](uploads.md)

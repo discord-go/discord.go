@@ -19,8 +19,8 @@ unexported field and is only accessible via the internal request path.
 internally by no-auth methods and prevents an authorization header.
 
 `Request` and `RequestNoAuth` are the JSON escape hatches. Multipart methods
-are described in [`uploads.md`](uploads.md). The client records 401, 403, and
-429 responses and can return `ErrInvalidRequestLimitExceeded` before another
+are described in [`uploads.md`](uploads.md). The client counts 401, 403 and
+non-shared 429 responses and can return `ErrInvalidRequestLimitExceeded` before another
 invalid request risks a Cloudflare IP ban. Successful non-empty response
 bodies decode into the supplied target; a nil target discards the body.
 
@@ -53,7 +53,7 @@ caller-owned context and valid credentials.
 
 Supply a custom `ratelimit.Limiter` to share bucket state or a custom
 `http.Client` to use a proxy, test server, or metrics transport. The custom
-HTTP client must implement `Do`, `Get`, and `Post` from [`../http/`](../http/README.md).
+HTTP client must implement `Do`, `Get`, and `Post` from [`../http/`](../http/index.md).
 Changing `BaseURL` is useful in tests but should not be used to bypass Discord
 route validation in production.
 
@@ -121,8 +121,8 @@ server-supplied delay; a context can still cancel that wait.
 
 The API is split into `Client` and auth constructors (`New`, `SetToken`,
 `SetBearerToken`, `SetBotToken`), request/multipart helpers, typed endpoint
-methods, response models, create/modify/query parameter structs, `APIError`
-and `CaptchaError`, audit-reason helpers, attachment helpers, and
+methods, response models, create/modify/query parameter structs, `APIError`,
+`CaptchaError` and `RateLimitError`, audit-reason helpers, attachment helpers, and
 attachment-size constants. [`requests.md`](requests.md),
 [`uploads.md`](uploads.md), and [`endpoints.md`](endpoints.md) document these
 subsections separately so the full exported surface remains navigable.

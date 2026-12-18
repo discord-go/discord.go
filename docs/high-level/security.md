@@ -44,6 +44,12 @@ error instead of an opaque identify failure.
 The default error handler redacts the bot token from log output by replacing
 occurrences with `[REDACTED]`.
 
+Webhook and interaction URLs contain credentials in the path. The REST
+client replaces the token and the remaining path with `[redacted]` in
+`RateLimitError.Bucket` and in the `URL` field of `*url.Error`. Custom HTTP
+transports and rate limiters still receive the original route. Keep it out
+of logs, traces and metric labels.
+
 ## Interaction Signature Verification
 
 Discord signs interaction webhook requests with Ed25519. Always verify the
@@ -91,9 +97,18 @@ func interactionHandler(w http.ResponseWriter, r *http.Request) {
 
 func main() {
     http.HandleFunc("/interactions", interactionHandler)
-    log.Fatal(http.ListenAndServe(":8080", nil))
+    server := &http.Server{
+        Addr:              "127.0.0.1:8080",
+        ReadHeaderTimeout: 5 * time.Second,
+        ReadTimeout:       10 * time.Second,
+        WriteTimeout:      10 * time.Second,
+    }
+    log.Fatal(server.ListenAndServe())
 }
 ```
+
+This example listens on loopback. Expose it to Discord through an HTTPS
+reverse proxy that forwards the original request body and signature headers.
 
 `VerifySignature` verifies only the Ed25519 signature. It does not check
 timestamp freshness. If you use it directly, you must validate the timestamp

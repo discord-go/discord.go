@@ -40,9 +40,10 @@ the client backs off one second between attempts. `Client.BucketState(route)`
 exposes the limiter's current state for a route so callers can inspect
 remaining budget and reset time without guessing.
 
-For webhook and interaction routes, `RateLimitError.Bucket` omits the token
-and everything after it. Pass the original route without its query string to
-`Client.BucketState` and keep that route out of logs.
+For webhook and interaction routes, `RateLimitError.Bucket` replaces the token
+and everything after it with `[redacted]`. For example, an interaction callback
+reports `/interactions/123/[redacted]`. Pass the original route without its
+query string to `Client.BucketState` and keep that route out of logs.
 
 ## Quick Start
 
@@ -106,7 +107,7 @@ while waiting returns the context error and does not send the request.
 
 The REST-facing API is the `ratelimit.Limiter` interface plus `NewLimiter`,
 `Client.MaxRetries`, `Client.BucketState`, and `RateLimitError`; the
-underlying [`../ratelimit/`](../ratelimit/README.md) package provides
+underlying [`../ratelimit/`](../ratelimit/index.md) package provides
 `Store`, `MemoryStore`, `BucketState`, `Info`, `ParseHeaders`, and all storage
 methods.
 
@@ -117,6 +118,6 @@ adoption without HTTP.
 
 ## Related APIs
 
-- [`../ratelimit/`](../ratelimit/README.md)
+- [`../ratelimit/`](../ratelimit/index.md)
 - [`requests.md`](requests.md)
-- [`../http/`](../http/README.md)
+- [`../http/`](../http/index.md)

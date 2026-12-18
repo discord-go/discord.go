@@ -17,13 +17,13 @@ The Developer Portal stores application metadata and bot configuration. Discord 
 
 ## Quick Start
 
-In the Developer Portal, choose **New Application**, open **Bot**, choose **Reset Token** only when necessary, and copy the new token to a secret store. Enable the `Guilds` intent in the code below. Save it as `main.go` in a Go module and run it:
+In the Developer Portal, choose **New Application**, open **Bot** and store
+the bot token securely. Set `DISCORD_TOKEN` in your environment. Save the
+program below as `main.go` in a new directory and run these commands there.
 
 ```bash
-export DISCORD_TOKEN='replace-with-a-bot-token'
 go mod init example.com/app-setup
-go mod edit -replace discord.go=/path/to/discord.go
-go get discord.go
+go get github.com/discord-go/discord.go/bot@v0.20.1-skill
 go run .
 ```
 

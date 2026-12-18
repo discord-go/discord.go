@@ -24,11 +24,19 @@ For a repeatable local measurement of string-form snowflake-list decoding,
 run `go test ./snowflake -run '^$' -bench '^BenchmarkIDsDecode$' -benchmem`.
 The benchmark does not measure network latency or full model decoding.
 
-### Byte Buffer Reuse
+### Multipart retries
 
-The `bytes.NewReader` used for request bodies is lightweight. For high-throughput
-applications, consider passing a custom `http.Client` with a transport that pools
-buffers.
+The REST client encodes each multipart upload once. After a 429 response it
+creates a fresh reader over the same bytes, including the original boundary.
+The body stays in memory until the request finishes.
+
+On Windows 386 with Go 1.27.5, a 1 MiB upload with one simulated retry
+allocated about 1.06 MB per operation, down from 2.12 MB in v0.20.0-skill.
+The benchmark uses a mock transport and measures local allocations.
+
+```sh
+go test ./rest -run '^$' -bench '^BenchmarkMultipartRetry$' -benchmem
+```
 
 ## Connection Pooling
 

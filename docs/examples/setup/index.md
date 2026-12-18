@@ -24,17 +24,17 @@ Discord has two separate control planes. The Gateway delivers events such as `RE
 
 ## Quick Start
 
-Create an empty module, add the local module as a dependency when working from a checkout, and run this complete program as `main.go`:
+Create a module and install the bot package.
 
 ```bash
 mkdir discord-bot
 cd discord-bot
 go mod init example.com/discord-bot
-go mod edit -replace discord.go=/path/to/discord.go
-go get discord.go
-export DISCORD_TOKEN='replace-with-a-bot-token'
-go run .
+go get github.com/discord-go/discord.go/bot@v0.20.1-skill
 ```
+
+Save the following program as `main.go`. Set `DISCORD_TOKEN` in your environment
+and run `go run .` from the module directory.
 
 ```go
 package main
@@ -152,5 +152,5 @@ Register static routes before `Run`; the bot's command synchronizer reads the ro
 - [Adding Your App](adding-your-app.md)
 - [Installation](installation.md)
 - [Linter](linter.md)
-- [Commands overview](../commands/README.md)
-- [Examples overview](../README.md)
+- [Commands overview](../commands/index.md)
+- [Examples overview](../index.md)

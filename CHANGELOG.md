@@ -3,6 +3,43 @@
 All notable changes to discord.go are documented here. The format follows
 Keep a Changelog, and versions use the repository's `vX.Y.Z-<codename>` tags.
 
+## [v0.20.1-skill] - 2026-12-18
+
+[v0.20.1-skill]: https://github.com/discord-go/discord.go/compare/v0.20.0-skill...v0.20.1-skill
+
+### Added
+
+- Add `ButtonBuilder.SetEmoji` for button emoji and `ButtonBuilder.SetSKUID`
+  for premium buttons.
+- Test Go 1.27.x on Linux, Windows and macOS. Dependency pull requests now
+  run `govulncheck`, `npm audit` and a documentation build.
+
+### Security
+
+- Redact webhook and interaction tokens in `rest.RateLimitError.Bucket`
+  and the URL field of REST request and transport errors. Use the original
+  route without its query string for `Client.BucketState` lookups.
+- Update `golang.org/x/crypto` to v0.33.0, `golang.org/x/sys` to v0.30.0
+  and `golang.org/x/net` to v0.35.0.
+- Update the documentation toolchain to Vue 3.5.47 and Vite 6.4.6.
+  The development server now listens on loopback by default.
+
+### Changed
+
+- Encode multipart uploads once per request and reuse the body after HTTP
+  429 responses. This cuts allocated bytes roughly in half in the local
+  benchmark for a 1 MiB upload with one retry.
+
+### Fixed
+
+- Wait for Redis Cluster to report the slot owner's replica before starting
+  the failover test.
+
+### Compatibility
+
+- Go 1.22 remains the minimum. This release uses `dave-go v0.2.7`,
+  `dave-go/mls-go v0.2.5` and `dave-go/godave v0.2.1`.
+
 ## [v0.20.0-skill] - 2026-12-15
 
 [v0.20.0-skill]: https://github.com/discord-go/discord.go/compare/v0.19.4-fuzz...v0.20.0-skill

@@ -15,7 +15,7 @@
   <a href="https://goreportcard.com/report/github.com/discord-go/discord.go"><img src="https://goreportcard.com/badge/github.com/discord-go/discord.go" alt="Go Report Card"></a>
   <img src="https://img.shields.io/badge/Discord%20API-v10-5865f2.svg" alt="Discord API v10">
   <img src="https://img.shields.io/badge/Go-1.22+-00add8.svg" alt="Go Version">
-  <img src="https://img.shields.io/badge/version-v0.20.0--skill-blue.svg" alt="Version">
+  <a href="https://github.com/discord-go/discord.go/releases/tag/v0.20.1-skill"><img src="https://img.shields.io/badge/version-v0.20.1--skill-blue.svg" alt="v0.20.1-skill"></a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License">
 </p>
 
@@ -46,10 +46,12 @@
 ## Installation
 
 ```bash
-go get github.com/discord-go/discord.go
+go get github.com/discord-go/discord.go/bot@v0.20.1-skill
 ```
 
-Requires Go 1.22 or newer. The library targets Discord API v10.
+Requires Go 1.22 or newer. The library targets Discord API v10. CI tests
+Go 1.27.x on Linux, Windows and macOS. See the [release notes](CHANGELOG.md)
+and [upgrade guide](docs/migration.md#upgrading-to-v0201-skill).
 
 ## Quick Start
 

@@ -44,6 +44,17 @@ memory and persistence strategy.
 - `Guilds` enabled for slash commands; add `GuildMessages` and
   `MessageContent` for prefix commands.
 
+### Install discord.go
+
+In your Go module, install the bot package for this release.
+
+```sh
+go get github.com/discord-go/discord.go/bot@v0.20.1-skill
+```
+
+See the [installation guide](examples/setup/installation.md) for a new project
+or the [migration guide](migration.md#upgrading-to-v0-20-1-skill) for an existing bot.
+
 ### Complete Example
 
 ```go
@@ -83,11 +94,11 @@ func main() {
 }
 ```
 
-Run it with:
+Save the program as `main.go` and set `DISCORD_TOKEN` in your environment.
+Run it from the module directory.
 
 ```bash
-export DISCORD_TOKEN='replace-with-a-bot-token'
-go run ./docs/examples/code/ping
+go run .
 ```
 
 ## Creating A Project
@@ -99,14 +110,14 @@ because global command changes can take a while to propagate.
 
 ## Using The Documentation
 
-- Start with [`high-level/`](high-level/README.md) when writing application code.
+- Start with [`high-level/`](high-level/index.md) when writing application code.
 - Coming from discordgo or discord.js? Read [`migration.md`](migration.md) for the concept map.
 - Read [`high-level/commands.md`](high-level/commands.md) before registering commands.
 - Read [`high-level/interactions.md`](high-level/interactions.md) before handling buttons, menus, modals, or autocomplete.
-- Read [`low-level/rest/`](low-level/rest/README.md) when calling resource endpoints directly.
-- Read [`low-level/gateway/`](low-level/gateway/README.md) when handling raw events, reconnects, compression, or shards.
+- Read [`low-level/rest/`](low-level/rest/index.md) when calling resource endpoints directly.
+- Read [`low-level/gateway/`](low-level/gateway/index.md) when handling raw events, reconnects, compression, or shards.
 - See [`api-coverage.md`](api-coverage.md) for the scheduled REST path inventory and its limits.
-- Use [`examples/`](examples/README.md) to copy a complete program shape, then return to the relevant API guide for production hardening.
+- Use [`examples/`](examples/index.md) to copy a complete program shape, then return to the relevant API guide for production hardening.
 
 ## Common Patterns
 
@@ -134,8 +145,8 @@ using `WithGuildCommandSync` during development.
 
 ## API Walkthrough
 
-The package map is maintained in [`low-level/README.md`](low-level/README.md)
-and [`high-level/README.md`](high-level/README.md). Each package page explains
+The package map is maintained in [`low-level/index.md`](low-level/index.md)
+and [`high-level/index.md`](high-level/index.md). Each package page explains
 its constructors, exported types, options, behavior, edge cases, examples, and
 related APIs. Resource endpoint groups are listed in
 [`low-level/rest/endpoints.md`](low-level/rest/endpoints.md).
@@ -165,6 +176,6 @@ application layout.
 - [`high-level/client.md`](high-level/client.md)
 - [`high-level/lifecycle.md`](high-level/lifecycle.md)
 - [`high-level/security.md`](high-level/security.md)
-- [`low-level/rest/README.md`](low-level/rest/README.md)
-- [`low-level/gateway/README.md`](low-level/gateway/README.md)
-- [`examples/README.md`](examples/README.md)
+- [`low-level/rest/index.md`](low-level/rest/index.md)
+- [`low-level/gateway/index.md`](low-level/gateway/index.md)
+- [`examples/index.md`](examples/index.md)

@@ -29,8 +29,12 @@ documentation, examples, or test coverage without weakening existing behavior.
 
 ## Verification
 
-Run the following before submitting a pull request (CI enforces `GOTOOLCHAIN=local`
-against the minimum supported Go version in `go.mod`):
+CI runs Linux tests, race checks and vet on Go 1.22.0 through 1.27.x.
+Windows and macOS test the core modules and auditbot on Go 1.22.0, 1.26.x
+and 1.27.x with cgo disabled. `GOTOOLCHAIN=local` keeps each job on its
+selected version.
+
+Run the following before submitting a pull request.
 
 ```bash
 test -z "$(gofmt -l $(git ls-files '*.go'))"
@@ -65,6 +69,13 @@ go run ./scripts/api_coverage --spec path/to/openapi.json
 ```
 
 ## Pull Requests
+
+Changes to Go module files, workspace files or npm manifests trigger
+[dependency checks](.github/workflows/dependencies.yml). They run
+`govulncheck` across all seven workspace modules, run `npm audit` with a
+high severity threshold and build the documentation. To preview the docs
+locally, run `npm ci --ignore-scripts` and `npm run docs:dev`. The server
+listens on loopback by default.
 
 Keep pull requests focused. Explain the Discord API source, wire-level changes,
 compatibility considerations, and tests. Do not combine unrelated formatting

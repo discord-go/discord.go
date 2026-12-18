@@ -15,7 +15,7 @@ By the end, you will have a running bot with slash commands.
 ```bash
 mkdir mybot && cd mybot
 go mod init mybot
-go get github.com/discord-go/discord.go
+go get github.com/discord-go/discord.go/bot@v0.20.1-skill
 ```
 
 ## Step 2: Write the Main File
@@ -31,12 +31,17 @@ import (
 
     "github.com/discord-go/discord.go/bot"
     "github.com/discord-go/discord.go/intents"
+    "github.com/discord-go/discord.go/snowflake"
 )
 
 func main() {
     token := os.Getenv("DISCORD_TOKEN")
     if token == "" {
         log.Fatal("DISCORD_TOKEN is required")
+    }
+    guildID, err := snowflake.Parse(os.Getenv("GUILD_ID"))
+    if err != nil || guildID == 0 {
+        log.Fatal("GUILD_ID must be a valid test guild ID")
     }
 
     router := bot.NewRouter()
@@ -58,7 +63,7 @@ func main() {
     client := bot.New(token,
         bot.WithIntents(intents.Guilds),
         bot.WithRouter(router),
-        bot.WithGuildCommandSync(os.Getenv("GUILD_ID")), // fast dev sync
+        bot.WithGuildCommandSync(guildID),
     )
 
     client.OnReady(func(ctx *bot.ReadyContext) {
@@ -73,10 +78,11 @@ func main() {
 
 ## Step 3: Run the Bot
 
+Set `DISCORD_TOKEN` and `GUILD_ID` in your environment. Use the numeric ID
+of the test server where you installed the bot.
+
 ```bash
-export DISCORD_TOKEN='your-bot-token'
-export GUILD_ID='your-test-guild-id'
-go run main.go
+go run .
 ```
 
 You should see:
@@ -88,8 +94,9 @@ registered 2 slash commands: /hello, /ping
 
 ## Step 4: Add Options
 
-Add a command with options. Options are passed as variadic
-`interactions.ApplicationCommandOption` values:
+Import `github.com/discord-go/discord.go/interactions` and register this
+command before `bot.New`. Pass each option as an additional argument to
+`router.Command`.
 
 ```go
 router.Command("greet", "Greet someone", func(ctx *bot.InteractionContext) {
@@ -114,19 +121,24 @@ router.Command("greet", "Greet someone", func(ctx *bot.InteractionContext) {
 
 ## Step 5: Add a Button
 
+Import `github.com/discord-go/discord.go/components` alongside
+`interactions`. Add these routes before `bot.New`.
+
 ```go
 router.Command("click", "Click the button", func(ctx *bot.InteractionContext) {
-    ctx.ReplyWithComponents("Click me!", []components.Component{
-        components.ActionRow{
-            Components: []components.Component{
-                components.Button{
-                    CustomID: "click_me",
-                    Label:    "Click!",
-                    Style:    components.ButtonStylePrimary,
-                },
-            },
-        },
-    })
+    button := components.NewButtonBuilder().
+        SetCustomID("click_me").
+        SetLabel("Click!").
+        SetEmoji(map[string]any{"name": "👋"}).
+        SetStyle(components.ButtonStylePrimary).
+        Build()
+    row := components.NewActionRowBuilder().AddComponents(button).Build()
+    if err := ctx.ReplyComplex(&interactions.InteractionCallbackData{
+        Content: "Click me!",
+        Components: []components.Component{row},
+    }); err != nil {
+        log.Printf("button response: %v", err)
+    }
 })
 
 // Handle the button click
@@ -145,16 +157,23 @@ client.OnError(func(err error) {
 
 ## Step 7: Add Graceful Shutdown
 
-`client.Run()` already handles SIGINT and SIGTERM. For custom shutdown:
+`client.Run()` already handles SIGINT and SIGTERM. If your service has a
+shutdown channel named `shutdownChan`, import `context` and replace the
+`client.Run()` block with the following code.
 
 ```go
 ctx, cancel := context.WithCancel(context.Background())
+defer cancel()
 go func() {
-    // Wait for your shutdown signal
-    <-shutdownChan
-    cancel()
+    select {
+    case <-shutdownChan:
+        cancel()
+    case <-ctx.Done():
+    }
 }()
-client.RunContext(ctx)
+if err := client.RunContext(ctx); err != nil {
+    log.Fatal(err)
+}
 ```
 
 ## Next Steps

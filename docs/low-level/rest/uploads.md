@@ -12,9 +12,11 @@ creation, and no-auth interaction webhook callbacks.
 `File` contains `Name`, `ContentType`, and an `io.Reader`. `FileFromBytes`
 creates an in-memory upload whose bytes remain reusable across requests.
 `FileFromPath` reads the file, uses the base filename, and infers
-`ContentType` from the extension. Both helpers store the content in memory so
-429 retries can rebuild the body; a `File` constructed manually with only a
-`Reader` is one-shot. `ContentType` is sent as the multipart part's
+`ContentType` from the extension. Both helpers keep the bytes for reuse
+across calls. A `File` constructed manually with only a `Reader` is one-shot.
+The client encodes the multipart body once per call. On a 429 retry it
+replays those bytes with the same boundary, even for a one-shot reader.
+`ContentType` is sent as the multipart part's
 `Content-Type`, falling back to `application/octet-stream`.
 
 Requests enforce `MaxFilesPerRequest` (10) and a per-file limit
@@ -117,6 +119,6 @@ and authentication are covered in [`requests.md`](requests.md).
 
 ## Related APIs
 
-- [`../messages/`](../messages/README.md)
-- [`../interactions/`](../interactions/README.md)
-- [`README.md`](README.md)
+- [`../messages/`](../messages/index.md)
+- [`../interactions/`](../interactions/index.md)
+- [`index.md`](index.md)

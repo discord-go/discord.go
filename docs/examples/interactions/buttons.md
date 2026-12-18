@@ -87,6 +87,23 @@ handler)`, then read the suffix with `ctx.Suffix()` (which returns `"123"`),
 and verify that the actor is allowed to close the ticket before performing
 the operation.
 
+## Premium buttons
+
+Use `SetSKUID` with the ID of a purchasable SKU from your application.
+Discord supplies the label and icon. Leave the custom ID, label, URL and
+emoji unset. A purchase button sends no interaction to the bot, so it
+doesn't need a router handler.
+
+```go
+premium := components.NewButtonBuilder().
+	SetStyle(components.ButtonStylePremium).
+	SetSKUID("1088510058284990888").
+	Build()
+```
+
+See Discord's [button reference](https://docs.discord.com/developers/components/reference#button)
+for the fields each style accepts.
+
 ## Slow Handlers
 
 The component response deadline is short. Defer before slow work:

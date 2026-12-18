@@ -12,9 +12,22 @@ The **Release consumer check** workflow uses Go 1.22 and runs
 voiceplayer packages and checks MLS, Redis limiter, and REST symbols without
 local replacements. It downloads from the Git
 repository directly to avoid cached negative proxy results after a new tag.
-The version must be a valid published tag, not a branch or local checkout.
+Use the exact published tag for the check.
 
-A successful build proves that the chosen package imports resolve and compile;
-it does not replace the full CI test matrix, a voice interoperability test, or
-checking that public module proxies have refreshed. See `dave-go/PORTING.md`
-for the nested module release procedure.
+A successful build confirms that the chosen package imports resolve and compile.
+Check the full CI matrix, live voice interoperability and public module
+proxy availability separately. See the
+[nested module release procedure](https://github.com/discord-go/discord.go/blob/main/dave-go/PORTING.md#maintaining-and-releasing-the-port).
+
+## Release documentation and templates
+
+Before tagging, update the changelog, README badge, installation commands,
+affected guides and the `Version` constant in `http/doc.go`. The constant
+omits the leading `v`. Include migration steps for observable changes such
+as redacted error fields.
+
+Once the parent tag is available, update the three [standalone templates](examples/templates/index.md)
+in a follow-up commit. In each template directory, run
+`GOWORK=off go get github.com/discord-go/discord.go@VERSION` with the new
+tag, then `GOWORK=off go mod tidy` and `GOWORK=off go test ./...`. This
+checks the published modules without local workspace substitutions.
