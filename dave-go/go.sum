@@ -1,7 +1,7 @@
 github.com/discord-go/discord.go/dave-go/godave v0.2.1 h1:qE2exgjDEgPrfPnIcDdOyumKBvMd3HpsSyM3w0CeY6g=
 github.com/discord-go/discord.go/dave-go/godave v0.2.1/go.mod h1:x0zcDORmOnrvcNSyvPt5AvQ5jDqflqhocnFI+5QtCwE=
-github.com/discord-go/discord.go/dave-go/mls-go v0.2.4 h1:hplvCxFgrJvVjXJg1UGlzKUM9H2EtdKQj1eb0BO5jV8=
-github.com/discord-go/discord.go/dave-go/mls-go v0.2.4/go.mod h1:kkMKXzmD+JBCXwheyvjvV9QzOcWuQSI8YlL4h0WvaJc=
+github.com/discord-go/discord.go/dave-go/mls-go v0.2.5 h1:oIvZUE+cQZx/dsfgcgtBcZmJpmZ4ibAzGbOS020Xrkk=
+github.com/discord-go/discord.go/dave-go/mls-go v0.2.5/go.mod h1:LPZEa1PP5pl0fKC712/2+Cfe7paKgc6tUh310rOYz4I=
 golang.org/x/crypto v0.33.0 h1:IOBPskki6Lysi0lo9qQvbxiQ+FvsCC/YWOecCHAixus=
 golang.org/x/crypto v0.33.0/go.mod h1:bVdXmD7IV/4GdElGPozy6U7lWdRXA4qyRVGJV57uQ5M=
 golang.org/x/sys v0.30.0 h1:QjkSwP/36a20jFYWkSue1YwXzLmsV5Gfq7Eiy72C1uc=

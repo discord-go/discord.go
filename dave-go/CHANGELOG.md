@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.7] - 2026-12-18
+
+### Changed
+
+- Require `mls-go v0.2.5` with `golang.org/x/crypto v0.33.0` and
+  `golang.org/x/sys v0.30.0`. The session API and wire format are unchanged.
+
 ## [v0.2.6] - 2026-12-15
 
 ### Fixed
